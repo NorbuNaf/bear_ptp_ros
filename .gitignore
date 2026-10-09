@@ -1,0 +1,16 @@
+# colcon output: rebuilt by `pixi run build`
+build/
+install/
+log/
+
+# The pixi environment itself. pixi.lock is NOT ignored: it pins every
+# package version, so a fresh checkout installs the same environment.
+.pixi/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+.DS_Store

@@ -1,0 +1,64 @@
+[workspace]
+name = "bear_ptp_ros"
+description = "ROS 2 bridge for the Bear_PTP mesh and directly attached IMUs on one clock"
+channels = ["robostack-humble", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+python = "3.11.*"
+ros-humble-ros-base = "*"
+ros-humble-sensor-msgs = "*"
+ros-humble-diagnostic-msgs = "*"
+ros-humble-launch-testing = "*"
+ros-humble-launch-testing-ros = "*"
+ros-humble-launch-testing-ament-cmake = "*"
+ros-humble-ament-cmake = "*"
+ros-humble-rosidl-default-generators = "*"
+ros-humble-ros2bag = "*"
+ros-humble-rosbag2-storage-default-plugins = "*"
+colcon-common-extensions = "*"
+cmake = "3.*"
+ninja = "*"
+pkg-config = "*"
+make = "*"
+compilers = "*"
+setuptools = "<=70"
+pyserial = "*"
+numpy = "*"
+# launch_testing in RoboStack Humble (1.0.x) registers pytest hooks with the
+# old py.path `path` argument, which pytest 9 removed: with pytest 9 any
+# pytest run in this environment stops with PluginValidationError before
+# collecting a test. pytest 8 still accepts it (Ubuntu 22.04 ships 6.2).
+pytest = ">=7,<9"
+empy = "3.3.4.*"
+matplotlib-base = "*"
+
+[activation.env]
+ROS_LOCALHOST_ONLY = "0"
+
+[tasks]
+# ROS's CMake chain (python_cmake_module + FindPython) cannot find the
+# environment's interpreter on its own on macOS, so it is passed explicitly.
+build = "colcon build --symlink-install --cmake-args -DPython_EXECUTABLE=$CONDA_PREFIX/bin/python -DPython3_EXECUTABLE=$CONDA_PREFIX/bin/python -DCMAKE_BUILD_TYPE=Release"
+
+# Every test: the Bear_PTP host package (links, clock fits, simulator) with
+# this environment's python, then each workspace package's tests, including
+# the end-to-end launch test against the simulator (~25 s). Prints a
+# PASS/FAIL line per suite; see scripts/test_all.sh for why not colcon test.
+test = { cmd = "bash scripts/test_all.sh", depends-on = ["build"] }
+
+# The protocol simulator on its own: a fake master (children node 2 and 3)
+# and a fake direct IMU on ptys, linked as /tmp/bear_ptp_sim/master and
+# /tmp/bear_ptp_sim/direct. Extra arguments go to the simulator, e.g.
+#   pixi run sim --node-error 3=300 2=-200
+sim = "python -m bear_ptp_host.sim --link-dir /tmp/bear_ptp_sim"
+
+# Simulator, bridge, direct IMU node and stitcher together. Extra arguments
+# are launch arguments, e.g.
+#   pixi run sim-test-setup node_errors:="3=300 2=-200" csv_path:=/tmp/timeline.csv
+sim-test-setup = { cmd = "bash -c 'source install/setup.bash && exec ros2 launch bear_ptp_bringup sim_test_setup.launch.py \"$@\"' sim-test-setup", depends-on = ["build"] }
+
+[pypi-dependencies]
+# The Bear_PTP host protocol package (links, clock fits, SI scales), from the
+# firmware repo next door; editable so a change there needs no reinstall.
+bear-ptp-host = { path = "../Bear_PTP/host", editable = true }

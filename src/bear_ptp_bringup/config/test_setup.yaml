@@ -1,0 +1,152 @@
+# Parameters for the Bear_PTP test setup: the mesh bridge, the direct IMU and
+# the timeline stitcher. Every launch file in bear_ptp_bringup loads this file
+# (argument `config`), then applies its own arguments on top: the launch
+# files always pass `port` and `csv_path` from their arguments (default ""),
+# so those two values here only matter when this file is handed to
+# `ros2 run ... --ros-args --params-file`.
+#
+# Numbers may be written with or without a decimal point (60 or 60.0): every
+# node converts them itself. Every stamp in this graph is acquisition time on
+# the host's system realtime clock. None of these nodes runs with use_sim_time: they refuse to start if
+# it is set, because simulated time is not the clock the stamps are on.
+
+mesh_bridge:
+  ros__parameters:
+    # Serial port of the Bear_PTP master (node 0). "" probes every Raspberry
+    # Pi USB port for a board whose status line says node 0: each probe lets
+    # go of a port at the first line saying what the board is, and a port
+    # that is busy (the direct IMU node probing it at the same moment) is
+    # tried again within a second. Launch argument `port` (mesh.launch.py)
+    # or `master_port` (test_setup).
+    port: ""
+    # Seconds between SET_TIME seeds of the master from this host's clock.
+    # The master's fit needs a fresh seed now and then to follow the host's
+    # rate; 60 s keeps it within a few µs without crowding the port.
+    reseed_s: 60.0
+    # While the master's fit holds fewer than 4 seeds it has no rate yet and
+    # its crystal drifts the mesh off the host between seeds (25 ppm is
+    # 1.5 ms a minute): seed it this often until it has them, ~30 s after
+    # start, a new session or a moved host clock. 0 = only reseed_s.
+    startup_reseed_s: 10.0
+    # Re-seed early when the host's realtime clock jumps by this many µs
+    # against the recent trend of realtime - free-running (chrony or a user
+    # stepped it, or slewed it that fast), then every 5 s until the master's
+    # status shows it took the new time. 0 turns the early re-seed off.
+    # The firmware averages a move under 1 ms into its fit rather than
+    # taking it at once: see the README, "Clock behaviour and known limits".
+    step_reseed_us: 500
+    # Every data frame of every child goes out on this one topic.
+    topic: /bear_ptp/samples
+    # header.frame_id is "<frame_prefix>/node<N>" unless frame_ids says otherwise.
+    frame_prefix: bear_ptp
+    # Per-stream frame ids, "node:report=frame" (report in decimal or 0x hex),
+    # or "node=frame" for all of a node's reports. Left out here: an empty
+    # list cannot be written in a ROS parameter file. Example:
+    # frame_ids: ["3:1=imu_link_node3", "2=mpu_link_node2"]
+    # History depth of the publisher. 1000 is 4 s of a 250 frame/s mesh, so
+    # a slow subscriber is not dropped from.
+    qos_depth: 1000
+    # Reliable delivery (true) or best effort (false). Subscribers must
+    # match: a reliable subscriber does not hear a best-effort publisher.
+    reliable: true
+
+direct_imu:
+  ros__parameters:
+    # Serial port of the Pico running Bear_direct_imu. "" probes the Pico
+    # ports for one that prints direct-IMU lines (busy ports as above).
+    # Launch argument `port` (direct_imu.launch.py) or `direct_port`
+    # (test_setup).
+    port: ""
+    # Seconds between PING bursts. Each burst's fastest round trip gives one
+    # point of the local -> host clock fit; once a second keeps the fit
+    # within tens of µs once ~10 points are in.
+    ping_period_s: 1.0
+    # PINGs per burst; only the one with the shortest round trip is kept.
+    burst: 8
+    # When the clock fit is ready and samples start to be published (they
+    # are dropped and counted before): at least clock_min_points bursts in
+    # the fit, spanning at least clock_min_span_s of the board's time, with
+    # a residual of at most clock_max_rms_us. A fit on a couple of seconds
+    # of bursts extrapolates its drift error into every stamp. 0 = the
+    # bear_ptp_host package's own default (PingClock: 5 bursts over 3.5 s,
+    # residual <= 100 us); clock_max_rms_us -1 = no bound. A setting this
+    # bear_ptp_host does not take is logged and ignored.
+    clock_min_points: 0
+    clock_min_span_s: 0.0
+    clock_max_rms_us: 0.0
+    # header.frame_id of every sample and Imu message.
+    frame_id: direct_imu
+    # Every report of the device, as SensorSample, SI units.
+    samples_topic: /direct_imu/samples
+    # The same samples as sensor_msgs/Imu, only the fields the report gives.
+    imu_topic: /direct_imu/imu
+    qos_depth: 1000
+    reliable: true
+
+stitcher:
+  ros__parameters:
+    # SensorSample topics merged onto the timeline.
+    inputs: ["/bear_ptp/samples", "/direct_imu/samples"]
+    # sensor_msgs/Imu topics also merged (stream id "<topic>:0:0", linear
+    # acceleration only: a message marking it "not provided" (REP-145,
+    # covariance[0] = -1) is skipped and counted). Left out: an empty list
+    # cannot be written here.
+    # imu_inputs: ["/some_other/imu"]
+    # Subscription reliability, apart from the publishers' `reliable` below.
+    # The bridges publish reliably, so `inputs` are heard reliably. Most IMU
+    # drivers publish best effort (SensorDataQoS), which a reliable
+    # subscription never hears; a best-effort one hears both kinds.
+    inputs_reliable: true
+    imu_inputs_reliable: false
+    # Where the merged, stamp-ordered samples go.
+    output_topic: /timeline
+    # Where the lag estimates go (bear_ptp_msgs/AlignmentEstimate).
+    alignment_topic: /timeline/alignment
+    # A sample is held at most this long waiting for a silent stream before
+    # it is released anyway. A stream whose samples arrive later than this
+    # shows up as "late" (out of order). It must outlast the mesh's RECAL
+    # halt: at every seed (every reseed_s, and on host clock steps) the
+    # children hold their data for 1 s and then send the backlog; below
+    # ~1.2 s the direct IMU's samples overtake it and the mesh backlog goes
+    # out late, every minute. The cost is latency only while a stream is
+    # silent: in steady flow a sample waits for the slowest stream's newest
+    # stamp (a few ms), during a halt up to ~1 s. Raw topics are unaffected.
+    max_delay_s: 1.5
+    # A stream silent for this long stops holding the others back; also
+    # above the RECAL halt, or the mesh is dropped from the watermark during
+    # it and its backlog is late. An unplugged board costs the others this
+    # once.
+    source_timeout_s: 2.0
+    # Stamps that cannot be right, judged against their arrival: one more
+    # than max_future_s after it arrived is dropped and counted (a bad
+    # stamp, a host clock stepped back -- it would otherwise take its stream
+    # out of the ordering until real time caught up); one more than
+    # max_past_s before is released at once, flagged late, without holding
+    # the other streams back. 0 turns a check off; max_past_s must exceed
+    # max_delay_s.
+    max_future_s: 5.0
+    max_past_s: 5.0
+    # How often the merger is asked for releasable samples.
+    tick_s: 0.005
+    # Write every released sample to this CSV (overlay can plot it). ""
+    # writes nothing. Launch argument `csv_path`.
+    csv_path: ""
+    # Stream ids are "<source>:<node>:<report>". The reference is what the
+    # others are measured against: the direct BNO085's accelerometer.
+    reference: direct_imu:0:1
+    # Streams whose lag against the reference is estimated: node 3's BNO085
+    # accelerometer (report 0x01) and node 2's MPU6050 (report 0x80 = 128).
+    # Only m/s^2 streams are compared. Positive lag = stamped late.
+    compare: ["bear_ptp:3:1", "bear_ptp:2:128"]
+    # Seconds of signal per estimate. 8 s holds enough distinct shakes for a
+    # single clear correlation peak and still follows a clock that moves.
+    window_s: 8.0
+    # Seconds between estimates.
+    period_s: 2.0
+    # Lags searched, ± milliseconds. A peak at the edge is reported invalid.
+    max_lag_ms: 50.0
+    # Resampling grid in µs; the peak is refined between grid points, so
+    # 500 µs still resolves lags of a few µs.
+    grid_us: 500
+    qos_depth: 1000
+    reliable: true

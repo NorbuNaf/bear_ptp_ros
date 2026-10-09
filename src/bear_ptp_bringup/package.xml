@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>bear_ptp_bringup</name>
+  <version>0.1.0</version>
+  <description>Launch files and parameters for the Bear_PTP mesh bridge, the direct IMU and the timeline stitcher, on hardware or against the protocol simulator</description>
+  <maintainer email="dhuparkrishiv@gmail.com">NorbuNaf</maintainer>
+  <license>MIT</license>
+
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>bear_ptp_bridge</exec_depend>
+  <exec_depend>bear_ptp_timeline</exec_depend>
+
+  <test_depend>launch_testing</test_depend>
+  <test_depend>launch_testing_ros</test_depend>
+  <test_depend>rclpy</test_depend>
+  <test_depend>bear_ptp_msgs</test_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

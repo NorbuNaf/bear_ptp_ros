@@ -1,0 +1,566 @@
+# bear_ptp_ros — Bear_PTP and a direct IMU on ROS 2, on one clock
+
+```
+                         single time source (GPS / NTP pool / site grandmaster)
+                                            │
+                              chrony  or  linuxptp (ptp4l + phc2sys)
+                                            │
+                      ┌─────────── host CLOCK_REALTIME ───────────┐
+                      │   (each PC / Jetson, disciplined to it)   │
+                      │                     │                     │
+           (a) SET_TIME seeds         (b) PING round trips   (c) ROS stamps
+                      │                     │                     │
+                      ▼                     ▼                     ▼
+          Bear_PTP master (node 0)    direct IMU Pico       header.stamp of every
+          over USB, mesh time         (Bear_direct_imu)     SensorSample / Imu =
+                      │               prints local_us;      acquisition time on
+                nRF24 mesh            host fits local →     this same clock
+                      ▼               host clock
+          children: t_us = acquisition
+          time in Unix µs on the
+          host's clock
+```
+
+This workspace puts every sample the Bear_PTP mesh and a directly attached
+IMU produce onto ROS 2 Humble, stamped with the instant the sensor took it,
+on the host's realtime clock. One clock: the host's `CLOCK_REALTIME`, which
+chrony or PTP keeps on a single time source. The mesh master is seeded from
+that clock, so the children already stamp in it; the direct IMU's own timer
+is mapped onto it by the host. A stitcher merges both into one stream in
+stamp order and measures, from the signals, how far apart the stamps of two
+sensors on the same body really are.
+
+It needs the Bear_PTP checkout next to it (`../Bear_PTP`): the firmware, and
+`host/bear_ptp_host`, the Python package that speaks the boards' USB
+protocol. The ROS nodes are thin wrappers around that package.
+
+## Why the stamps are acquisition times
+
+A sample's `header.stamp` is when the sensor measured it, never when its
+bytes reached the host. USB and the radio add milliseconds of latency, and
+not the same milliseconds for every sample: the mesh holds frames while a
+child recalibrates, USB delivers in bursts, a busy host reads late. A stamp
+taken at arrival would move with all of that; an acquisition stamp does not.
+
+- **Mesh children** stamp each sample on their own clock, which the mesh
+  keeps on the master's, which the bridge seeds from the host's realtime
+  clock (`SET_TIME <unix_us> AT <t2>` after 8 PINGs: every 10 s until the
+  master has learnt its rate, then every 60 s, and early after a host
+  clock step until the master accepts it). A child's `t_us` is
+  already acquisition time in Unix microseconds on the host's clock; the
+  bridge copies it into the header and converts nothing.
+- **The direct IMU** prints its local `time_us_64()` at acquisition. Once a
+  second the host sends 8 PINGs; the fastest round trip gives one
+  (local, host) pair, and a line fitted through those pairs maps local time
+  onto the host's free-running clock (`CLOCK_MONOTONIC_RAW` on Linux, which
+  chrony and phc2sys never slew; `time.monotonic` on macOS). At publish
+  time the node adds the host's current realtime − free-running offset, so
+  every step or slew of the realtime clock shows in the next stamp and
+  never bends the fit.
+
+The two halves follow the host's clock differently, and not always
+equally fast: see [Clock behaviour and known limits](#clock-behaviour-and-known-limits).
+
+`SensorSample.received` is the other time: the host's realtime clock when
+the first byte of the sample's line arrived. It is there for diagnostics
+(`received − stamp` is the whole sensor-to-host latency) and nothing orders
+or aligns by it.
+
+Each bridge's serial reader only stamps and parses a line and puts the
+event on a queue; a publisher thread per node takes them off in order and
+publishes at once (hand-off median 12 µs, p95 34 µs at 1 kHz on the
+simulator). No batching, no reordering, and a slow publish never delays
+the reader's next PING answer, which would lengthen a measured round trip.
+`/diagnostics` shows the queue (`publish_queue`, `queue_delay_max_us`,
+`queue_delay_peak_us`). The stitcher is the one place that waits, by
+design (see `max_delay_s`).
+
+## Packages
+
+| Package | Kind | What it holds |
+|---|---|---|
+| `bear_ptp_msgs` | ament_cmake | `SensorSample`, `AlignmentEstimate` |
+| `bear_ptp_bridge` | ament_python | nodes `mesh_bridge` and `direct_imu` |
+| `bear_ptp_timeline` | ament_python | node `stitcher`, script `overlay`, the merge and lag-estimate cores |
+| `bear_ptp_bringup` | ament_python | launch files and `config/test_setup.yaml`; the end-to-end test |
+
+## Nodes and topics
+
+| Topic | Type | Publisher | Contents |
+|---|---|---|---|
+| `/bear_ptp/samples` | `bear_ptp_msgs/SensorSample` | `mesh_bridge` | every data frame of every child, SI units, `source` "bear_ptp", `frame_id` `bear_ptp/node<N>` |
+| `/direct_imu/samples` | `bear_ptp_msgs/SensorSample` | `direct_imu` | every sample of the direct IMU, SI units, `source` "direct_imu", node 0, `clock` = `CLOCK_HOST_FIT` |
+| `/direct_imu/imu` | `sensor_msgs/Imu` | `direct_imu` | the same samples, only the field the report gives; absent fields have covariance[0] = −1 (REP-145). Accelerometer (0x01, 0x80) → `linear_acceleration`, gyro (0x02, 0x81, rad/s) → `angular_velocity`, rotation vectors (0x05, 0x08) → `orientation`; the BNO085's gravity-free linear acceleration (0x04) and gravity (0x06) are not accelerometer readings and go out on `samples` only |
+| `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | both bridges, 1 Hz | master state, session, seeds, seed RTT, step; per child rate, lost, sequence gaps, latency floor, backwards stamps; direct clock fit points, span, ready, RTT floor, residual, drift, re-anchors; the publish queue |
+| `/timeline` | `bear_ptp_msgs/SensorSample` | `stitcher` | every input sample, republished in stamp order |
+| `/timeline/alignment` | `bear_ptp_msgs/AlignmentEstimate` | `stitcher` | measured lag of each compared stream against the reference, every `period_s` |
+
+A stream is named `<source>:<node>:<report>`: `direct_imu:0:1` is the direct
+BNO085's accelerometer (SH-2 report 0x01), `bear_ptp:3:1` node 3's BNO085,
+`bear_ptp:2:128` node 2's MPU6050 accelerometer (report 0x80).
+`AlignmentEstimate.lag_us > 0` means the other stream is stamped **late**
+against the reference: the same shake carries a larger stamp in it.
+
+`SensorSample.clock` says how a stamp was made: 1 mesh child synced, 2 mesh
+child converged, 3 host fit of a direct device, 0 unknown. `values` are SI
+(g → m/s², deg/s → rad/s, µT → T); `raw`, `raw_scale` and `raw_unit` are the
+words and scale exactly as the board sent them.
+
+Every node refuses to start with `use_sim_time:=true`: the stamps are on the
+system clock, and simulated time would place them nowhere.
+
+## Parameters
+
+`src/bear_ptp_bringup/config/test_setup.yaml` sets every parameter of the
+three nodes, each with a comment on what it does; the launch files load it
+and lay their own arguments (ports, CSV path) on top. Numbers may be given
+with or without a decimal point (`window_s:=8` works); a value that is not
+a number stops the node with one error line naming the parameter. The
+defaults below are the nodes' own, used when a parameter is not set; the
+yaml uses them too except where the last column says otherwise.
+
+| Node | Parameter | Default | Effect |
+|---|---|---|---|
+| `mesh_bridge` | `port` | `""` | master's serial port; empty probes the Pico ports for node 0 (see below) |
+| | `reseed_s` | 60.0 | seconds between seeds of the master |
+| | `startup_reseed_s` | 10.0 | seconds between seeds while the master's fit holds fewer than 4 seeds and so has no rate (start, new session, a host move over 1 ms); 0 = `reseed_s` only |
+| | `step_reseed_us` | 500 | re-seed early when the host's realtime clock jumps this far against the recent trend of realtime − free-running (a step, or a slew fast enough to look like one), then every 5 s until the master's status shows it took the new time; 0 = off |
+| | `frame_ids` | — | `"node:report=frame"` or `"node=frame"` overrides of `frame_prefix/node<N>` |
+| `direct_imu` | `port` | `""` | direct IMU's serial port; empty probes for a board printing direct-IMU lines |
+| | `ping_period_s`, `burst` | 1.0, 8 | one clock-fit point per burst, from its fastest round trip |
+| | `clock_min_points`, `clock_min_span_s`, `clock_max_rms_us` | 0, 0.0, 0.0 | when the clock fit is ready and samples start to be published; 0 = bear_ptp_host's default: 5 bursts spanning 3.5 s with a residual RMS of at most 100 µs; `clock_max_rms_us` −1 = no bound |
+| `stitcher` | `inputs` | both sample topics | SensorSample topics to merge (`imu_inputs` adds sensor_msgs/Imu topics; an Imu whose `linear_acceleration_covariance[0]` is −1 has no acceleration and is skipped and counted) |
+| | `max_delay_s` | 1.5 | longest a sample waits for slower streams before it is released anyway; above the children's 1 s RECAL halt, so a seed does not reorder `/timeline` |
+| | `source_timeout_s` | 2.0 | a stream silent this long stops holding the others back; also above the halt |
+| | `max_future_s`, `max_past_s` | 5.0, 5.0 | a stamp more than `max_future_s` after its own arrival is dropped and counted (`future`); one more than `max_past_s` before it is released at once, flagged late, without holding the others back (`stale`); 0 turns a check off |
+| | `reference`, `compare` | `direct_imu:0:1`, `[bear_ptp:3:1, bear_ptp:2:128]` | what the lags are measured against, and of what; accelerometer streams only |
+| | `window_s`, `period_s`, `max_lag_ms` | 10.0, 2.0, 50 | signal per estimate, time between estimates, lags searched; `test_setup.yaml` sets `window_s` 8.0 |
+| | `csv_path` | `""` | write every released sample to this CSV (`overlay` plots it) |
+| | `inputs_reliable`, `imu_inputs_reliable` | true, false | subscription reliability for `inputs` and `imu_inputs`. A reliable subscriber does not hear a best-effort publisher, and most IMU drivers publish best effort (SensorDataQoS); a best-effort subscriber hears both |
+| all | `qos_depth`, `reliable` | 1000, true | publisher history and reliability (the bridges' sample topics; the stitcher's `/timeline` and `/timeline/alignment`) |
+
+`max_delay_s` costs latency only while a stream is silent: in steady flow a
+sample waits for the slowest stream's newest stamp, a few ms. During a
+RECAL halt the other streams wait up to about 1 s, and an unplugged board
+holds them back for `source_timeout_s` once.
+
+**Port auto-detection** (`port:=""`): each bridge probes the Raspberry Pi
+USB ports and lets a port go at the first line that says what the board is
+(a master's, a child's or a direct IMU's status), so a bridge that probes
+the other bridge's board holds it for about a second at most. A port open
+in another process counts as busy, not absent: when nothing was found but a
+port was busy, the bridge tries again after a random 0.2–0.8 s, up to 10
+rounds in a row, then at its normal retry pace. Both bridges can therefore
+auto-detect at the same time, and `test_setup.launch.py` logs a note when
+both ports are empty. Naming the ports (`/dev/serial/by-id/...`) is still
+faster and never picks the wrong board.
+
+## One clock across a PC and a Jetson
+
+Each host stamps on its own realtime clock, so two hosts agree only as well
+as their clocks do. Put both on one source. Pick one machine — usually the
+PC, which can reach NTP or a GPS — as the server; the other follows it over
+the LAN. Whatever the PC's own clock follows (NTP pool, GPS, a site PTP
+grandmaster) is then the single source for the whole system.
+
+### chrony (any NIC, tens of µs on a quiet LAN)
+
+On the PC (server), `/etc/chrony/chrony.conf`, keeping its upstream lines:
+
+```
+allow 192.168.10.0/24      # the robot LAN
+local stratum 10           # keep serving the LAN if upstream is lost
+hwtimestamp *              # use NIC timestamps where the driver has them
+```
+
+On the Jetson (client), replace the `pool`/`server` lines with:
+
+```
+server 192.168.10.1 iburst minpoll 0 maxpoll 2 xleave
+makestep 0.1 3             # step only while starting; slew afterwards
+hwtimestamp *
+```
+
+`minpoll 0 maxpoll 2` polls every 1–4 s, which a LAN can afford and which
+follows a drifting crystal closely; `xleave` (interleaved mode, both ends
+chrony) takes the server's transmit timestamp after the packet left.
+Disable any other time daemon on the client (`systemctl disable --now
+systemd-timesyncd`) so only chrony steers the clock. Restart chrony on
+both (`sudo systemctl restart chrony`), then check on the client:
+
+```
+chronyc tracking           # "System time" = offset now; "RMS offset" = typical
+chronyc sources -v         # the server should be marked '*'
+```
+
+### linuxptp (hardware timestamping, single µs)
+
+Where both NICs timestamp in hardware, PTP does better. Check with
+`ethtool -T <iface>`: it needs `hardware-transmit`, `hardware-receive` and a
+`PTP Hardware Clock` index. The Jetson Orin's eqos Ethernet MAC has them
+(`ethtool -i <iface>` names the driver, so you can tell which interface it
+is on your carrier board); most USB Ethernet adapters do not — use chrony
+on those. Install with `sudo apt install linuxptp`. The commands below say
+`eth0`; use the interface `ethtool -T` approved.
+
+On the PC (grandmaster; its system clock drives its NIC's clock):
+
+```
+sudo ptp4l -i eth0 -m --priority1 100     # win the best-master election
+sudo phc2sys -a -rr -m                    # CLOCK_REALTIME -> eth0's PHC
+```
+
+On the Jetson (slave; its NIC clock drives its system clock):
+
+```
+sudo ptp4l -i eth0 -m -s                  # slave only
+sudo phc2sys -a -r -m                     # eth0's PHC -> CLOCK_REALTIME
+```
+
+Keep chrony running on the PC (it follows the upstream source) and stop it,
+and systemd-timesyncd, on the Jetson (only phc2sys may steer that clock).
+`-a` takes the UTC−TAI offset from ptp4l, so the realtime clocks agree in
+UTC.
+
+To run them as services, **do not enable the distribution's
+`phc2sys@eth0` unit as shipped on the PC.** Debian's and Ubuntu's linuxptp
+package runs `phc2sys -w -s %I` there, which makes the NIC's clock the
+source and `CLOCK_REALTIME` the target: the reverse of `-a -rr`, so the
+PC's system clock would follow a free-running NIC clock while chrony also
+steers it. The packaged `ptp4l@.service` runs `ptp4l -f
+/etc/linuxptp/ptp4l.conf -i %I`, without `--priority1 100` or `-s`, so with
+the stock config both ends are at priority 128 and the Jetson can win the
+election. Put the roles in the config and override phc2sys's command line
+(check yours with `systemctl cat ptp4l@eth0 phc2sys@eth0` first):
+
+```
+# /etc/linuxptp/ptp4l.conf, [global] section
+priority1   100      # on the PC
+slaveOnly   1        # on the Jetson instead (linuxptp 4 calls it clientOnly)
+
+# sudo systemctl edit phc2sys@eth0  -- the drop-in, on the PC:
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/phc2sys -a -rr
+# ... and on the Jetson:
+[Service]
+ExecStart=
+ExecStart=/usr/sbin/phc2sys -a -r
+```
+
+then `sudo systemctl enable --now ptp4l@eth0 phc2sys@eth0` on both.
+Verify on the Jetson:
+
+```
+sudo pmc -u -b 0 'GET CURRENT_DATA_SET'   # offsetFromMaster, ns: NIC vs the PC
+sudo pmc -u -b 0 'GET TIME_STATUS_NP'     # master_offset, gmIdentity
+journalctl -u phc2sys@eth0 -f             # "CLOCK_REALTIME phc offset  ... s2"
+```
+
+Both offsets should sit within a few µs once `s2` (locked) shows.
+
+None of the chrony or linuxptp instructions here has been run on this
+project's machines yet; they follow the tools' documentation and the
+packaged units of linuxptp 3.1 (Ubuntu 22.04, Debian 12). Check each step
+as you go.
+
+### ROS across two machines
+
+Both hosts need the same `ROS_DOMAIN_ID` and DDS multicast on the LAN.
+The pixi environment sets `ROS_LOCALHOST_ONLY=0`; set it on a native
+install too if it is not already.
+
+## Install
+
+### pixi (macOS or Linux, no system ROS)
+
+```bash
+curl -fsSL https://pixi.sh/install.sh | bash   # once; installs ~/.pixi/bin/pixi
+cd bear_ptp_ros                                # next to ../Bear_PTP
+pixi install                                   # ROS Humble (RoboStack), Python 3.11, bear_ptp_host editable
+pixi run build
+pixi run test
+```
+
+`pixi.toml` pins pytest below 9: RoboStack Humble's launch_testing still
+registers its pytest hooks with an argument pytest 9 removed, and with it
+installed no pytest run in the environment gets past start-up. Run things
+in the environment with the workspace sourced:
+
+```bash
+pixi run bash -c 'source install/setup.bash && ros2 launch bear_ptp_bringup test_setup.launch.py ...'
+```
+
+### Native ROS Humble (Ubuntu 22.04, or JetPack 6 on a Jetson)
+
+From the directory that holds both checkouts (`Bear_PTP/` and
+`bear_ptp_ros/` side by side):
+
+```bash
+sudo apt install ros-humble-ros-base ros-humble-sensor-msgs ros-humble-diagnostic-msgs \
+    ros-humble-launch-testing-ros python3-colcon-common-extensions \
+    python3-serial python3-numpy python3-matplotlib python3-pytest python3-pip
+source /opt/ros/humble/setup.bash
+python3 -m pip install --user -e Bear_PTP/host       # bear_ptp_host
+cd bear_ptp_ros && colcon build --symlink-install && source install/setup.bash
+sudo usermod -aG dialout $USER                       # serial ports; log in again
+```
+
+The native install has not been tried yet; only the pixi environment on
+macOS has. On Linux, colcon's own `colcon test && colcon test-result
+--verbose` should also work (untested). On macOS it does not: colcon gathers each package's environment
+through `/bin/sh`, which System Integrity Protection starts without
+`DYLD_LIBRARY_PATH`, so the message libraries do not load. `pixi run test`
+(`scripts/test_all.sh`) runs pytest per package instead, on both.
+
+Serial ports: `/dev/ttyACM*` on Linux, `/dev/cu.usbmodem*` on macOS. The
+names move between boots; `/dev/serial/by-id/usb-Raspberry_Pi_Pico_<serial>-if00`
+does not, and is the one to put in a launch command.
+
+## Running against the simulator
+
+No boards needed. `bear_ptp_host.sim` puts a fake master (children node 2
+with an MPU6050, node 3 with a BNO085) and a fake direct BNO085 on
+pseudo-terminals that speak the firmware's protocol byte for byte. Every
+simulated sensor feels one body's motion at the true instant on this host's
+realtime clock. The master's crystal runs 25 ppm fast and the direct IMU's
+40 ppm slow; a child's stamp is the simulated master's world clock (the
+seeds the bridge sent, through a fit like the firmware's) at the instant of
+acquisition, plus an error you choose. Every accepted re-seed halts the
+children for the 1 s RECAL window, after which their backlog arrives.
+
+```bash
+pixi run sim-test-setup node_errors:="3=300 2=-200" csv_path:=/tmp/timeline.csv
+# in another shell:
+pixi run bash -c 'source install/setup.bash && ros2 topic echo /timeline/alignment'
+```
+
+Once the master has its rate (about 30 s: seeds at 0, 10, 20 and 30 s),
+the stitcher should report node 3 about +300 µs and node 2 about −200 µs
+against the direct IMU (lag = node error − direct error; `direct_error:=`
+moves the reference). The first estimates read high: until then the
+master runs on its crystal between seeds. The launch waits for the
+simulator to print its links (`<link_dir>/master`, `<link_dir>/direct`,
+default `/tmp/bear_ptp_sim`) and then starts the three nodes on them;
+stopping the simulator stops the launch. `pixi run sim --node-error 3=300`
+runs the simulator alone for the other launch files or the Bear_PTP tools.
+Afterwards:
+
+```bash
+pixi run bash -c 'source install/setup.bash && ros2 run bear_ptp_timeline overlay /tmp/timeline.csv --align'
+```
+
+The simulator's USB legs are fixed, 200 µs each way by default. Options the
+launch file has no argument for (`--usb-out-us`, `--usb-in-us`,
+`--direct-usb-out-us`, `--direct-usb-in-us`, `--recal-window-s`,
+`--drift-ppm`, ...; `python -m bear_ptp_host.sim --help`) reach it through
+the environment: `BEAR_PTP_SIM_ARGS="--usb-out-us 700" pixi run
+sim-test-setup ...`; the command line wins over the variable. Unequal legs
+bias a seed or a clock fit by (in − out)/2, and no PING exchange can see
+it: that is what the simulator can show and the bridge cannot correct. It
+does not model USB's 1 ms frame timing or jitter on the legs, and its
+master learns its rate from two seeds where the firmware needs four.
+
+### Measured on the simulator (2026-10-08, macOS, M-series)
+
+`src/bear_ptp_bringup/test/test_sim_end_to_end.py` runs this with node 3
+at +300 µs, node 2 at −200 µs, the direct IMU at 0, window 8 s, period
+2 s, sensor noise 0.005 m/s², and on purpose with unequal USB legs: the
+master's 700 µs out and 100 µs back (every seed −300 µs, so every mesh stamp
+300 µs early) and the direct IMU's 100 µs out and 300 µs back (its stamps
++100 µs late). It re-seeds every 5 s, so the master has its rate early and
+the run sees at least two RECAL halts per child. Expected: node 3
+(300 − 300) − 100 = **−100 µs**, node 2 (−200 − 300) − 100 = **−600 µs**.
+It checks that both sample topics flow; that a child's `received − stamp`
+is never negative and its 10th percentile sits near the simulated 3 ms
+delivery; that `/timeline` never steps backwards once every stream is
+flowing, with the stitcher's shipped `max_delay_s` and `source_timeout_s`,
+across the halts; that direct stamps are never after their own arrival
+(median within 5 ms; measured median 2.0 ms); and
+that the latest estimate whose window starts 10 s after the direct clock
+came up is within ±80 µs. A seed with the rtt/2 sign flipped fails it
+(node 3 at −926 µs). Each run takes about 25 s.
+
+| Run | node 3 (expected −100 µs) | node 2 (expected −600 µs) |
+|---|---|---|
+| 1 (`pixi run test`, clean rebuild) | −75.7 | −576.0 |
+| 2 | −103.0 | −586.5 |
+| 3 | −82.8 | −600.9 |
+| 4 | −66.3 | −579.6 |
+| 5 (`pixi run test`, clean rebuild, startup seeds added) | −92.4 | −596.9 |
+| 6 | −85.1 | −615.6 |
+| 7 | −96.7 | −577.8 |
+| 8 | −77.4 | −586.8 |
+
+Mean node 3 −85 µs, node 2 −590 µs; the worst run is 34 µs off, against
+the ±80 µs tolerance. Every run saw three or four 1 s halts per child and
+no backward step on `/timeline` once all streams flowed. Both lags sit
+10–30 µs high on most runs. Node 3 and the direct IMU both
+sample every 7874 µs, so their relative sample phase stays fixed for a
+window and the linear resampling error does not average out
+(`test_alignment.py` measures it at up to ±23 µs over 16 phases with a
+smooth signal, ±42 µs with the simulator's motion); the host reader's
+wake-up time also adds to the measured in-leg. At the simulator's default
+noise (0.02 m/s²) an 8 s window pins a lag to about 30 µs rms, which is
+why the test turns the noise down. A 75 s live run at the default noise
+and default legs, after the first 30 s, read node 3 at +223 to +318 µs and
+node 2 at −136 to −268 µs (expected +300 and −200).
+
+The first version of the simulator's motion made this useless: its taps
+were 3–10 ms pulses with a kink at the start, sampled by sensors at
+100–127 Hz with no anti-alias filter, and the estimates wandered ±1 ms
+with exact stamps. The taps now rise over 30–60 ms, as a real shake seen
+through a sensor's filter does.
+
+## Hardware test procedure
+
+The point is to see the mesh's stamps and the host-fitted stamps agree on
+real boards.
+
+1. Flash the mesh as usual (Bear_PTP `README.md`, Build and Run): the
+   master, node 2 with the MPU6050, node 3 with the BNO085. Flash
+   `Bear_direct_imu` (Bear_PTP `README.md`, "Direct IMU on USB") onto a
+   spare Pico with a second BNO085 on SPI1, and plug the master and the
+   direct IMU into the same host.
+2. Bolt the direct IMU's BNO085 rigidly to node 3's BNO085: same plate,
+   no foam, short and stiff. Anything that flexes adds a mechanical delay
+   the stitcher will report as lag.
+3. Find the two ports (`ls /dev/serial/by-id/`) and start everything,
+   naming both:
+   ```bash
+   ros2 launch bear_ptp_bringup test_setup.launch.py \
+       master_port:=/dev/serial/by-id/...master... \
+       direct_port:=/dev/serial/by-id/...direct... csv_path:=/tmp/bench.csv
+   ```
+   Wait until node 3 shows on `/bear_ptp/samples` (its child must be
+   `SYNCED`) and the direct node logs `clock fit ready`, then give it a
+   minute: the master needs about 30 s of startup seeds to learn its
+   rate (see [Clock behaviour and known limits](#clock-behaviour-and-known-limits)).
+   Start only once the host's clock has settled, and keep it still.
+4. Shake the plate by hand for a minute: sharp taps and twists, not a slow
+   rock. Watch `ros2 topic echo /timeline/alignment` for
+   `other: bear_ptp:3:1`; `lag_us` is how late node 3's stamps are against
+   the direct IMU's, which the host maps onto its own clock, with
+   correlation near 1.
+5. Compare BNO085 to BNO085. The MPU6050 (node 2) is stamped at its
+   data-ready edge, after its digital low-pass filter has delayed the
+   signal by about 5 ms that nothing corrects, so `bear_ptp:2:128` reads
+   several ms late for a reason that has nothing to do with the clocks.
+6. Plot it: `ros2 run bear_ptp_timeline overlay /tmp/bench.csv --align`.
+
+## Clock behaviour and known limits
+
+Nothing in this workspace has run on the boards yet. The bridges, the
+stitcher, the direct IMU firmware, the startup and step re-seeding and the
+chrony/PTP setup above have run only against the simulator, on macOS.
+The [hardware test procedure](#hardware-test-procedure) is what will say
+how far the two kinds of stamps really agree.
+
+**The mesh follows the host's clock by seeds, and averages small moves.**
+The mesh bridge seeds the master with `SET_TIME` every 10 s until its fit
+holds four seeds and knows its rate (about 30 s after start), then every
+60 s, and early after a host clock step of 500 µs or more, every 5 s until
+the master's status shows it took the new time. What the master does with
+a seed depends on how far it is from its model (`src/host_time.h`):
+
+| Seed vs the master's model | Master | Mesh stamps |
+|---|---|---|
+| more than 1 s | held out; three in a row start a new session | follow after the third seed, about 10 s |
+| 1 ms to 1 s | its fit restarts from this seed | follow in full at the next recalibration point |
+| under 1 ms (`HT_JITTER_US`), once the fit has its rate | joins a least-squares fit over the last 32 seeds | move only part of the way |
+
+The direct IMU takes any move of the host's clock at its next sample. So
+after a move of the host clock under 1 ms, from a step or a slew, the mesh
+lags the direct IMU for many minutes: worked through the firmware's fit, an
+800 µs move leaves the mesh 705 µs behind after the next seed, 368 µs after
+five, overshooting by 245 µs after twenty, and settled only after about 40
+seeds (40 minutes at one a minute). The early re-seed cannot help, since
+the master averages that seed too. The stitcher then reports that
+difference as lag, and nothing in the stamps says so. The fix is a
+firmware change that has not been made: a flag on `SET_TIME` (say
+`MOVED`) that makes the master restart its fit as it does for a 1 ms move,
+or the host mapping the mesh's time onto its own instead of trusting it.
+
+Until then, keep the host's clock still while the bridges run:
+
+- Start the bridges only once chrony or PTP has settled. With chrony,
+  `chronyc waitsync 0 0.00001` waits, with no limit on tries, until the
+  correction chrony still has to make is under 10 µs, and `chronyc
+  tracking` shows "System time" within a few µs. Recent chrony counts
+  half the root delay and the root dispersion in that bound, so on a
+  client whose server is far from its own source, raise the bound to
+  what `tracking` settles at. With PTP, wait until `phc2sys` shows `s2` and
+  `pmc -u -b 0 'GET TIME_STATUS_NP'` shows `master_offset` within a few
+  µs (nanoseconds in its output).
+- Do not step the clock while running: keep `makestep` limited to start
+  (`makestep 0.1 3`), and run no `date -s`, `ntpdate` or second time daemon.
+- A host clock that a settled chrony or phc2sys trims by a few µs at a
+  time is fine: that is a rate, and the master's fit learns rates.
+
+**Each seed halts the children for about 1 s.** Every seed the master
+takes is a recalibration point: the children stop publishing for the
+RECAL window (`BEAR_PTP_RECAL_WINDOW_US`, 1 s) and then send their
+backlog. Stamps are unaffected; arrival is late by up to a second. With
+the startup seeds that is three halts in the first 30 s (the very first
+seed does not halt anything) and then one a minute, plus any after a host
+step. `/bear_ptp/samples` gets the backlog
+in a burst; the stitcher's `max_delay_s` (1.5 s) and `source_timeout_s`
+(2.0 s) outlast the halt, so `/timeline` stays in stamp order, and every
+stream on it waits up to about 1 s while a halt lasts.
+
+**Both boards stamp a pong's `t3` before formatting it.** `src/host_time.c`,
+which answers PINGs on the master and on the direct IMU alike, reads `t3`
+before it prints the pong. The printing time therefore counts as USB
+delay on the way back, and both the master's seeds and the direct IMU's
+clock fit place the board's time late by about half of it (estimated at
+10–25 µs, not measured). It is the same code on both boards, so it
+mostly cancels in the mesh-versus-direct lag. Stamps against the host's
+real clock are late by that much. Reading `t3` after formatting is a
+firmware change that has not been made.
+
+**Half a round trip is an assumption.** The host places a board's `t2`
+half a round trip after its PING left. USB's two legs need not be equal,
+and any difference, (in − out)/2, goes into every seed and every direct
+stamp. No PING exchange can measure it; the simulator can show it, and
+only the hardware procedure can measure it.
+
+**The first minute.** The direct IMU publishes once its clock fit has 5
+bursts spanning 3.5 s with a residual of at most 100 µs (about 5 s after
+the port opens; samples before then are dropped and counted). The mesh
+needs about 30 s of startup seeds for its rate, and until then drifts from
+the host by its crystal's error between seeds (up to 250 µs over 10 s
+at 25 ppm). Judge lags only after the first minute.
+
+## Other known limitations
+
+- **Child state is not in the frames.** A data frame says synced or
+  converged, but not that its child is in HOLDOVER or which session it
+  belongs to. Only the master's and children's status lines carry that, and
+  the bridge reads only the master's port.
+- **RECAL can move stamps backwards.** When the master takes a new seed,
+  every child moves with it at the recalibration point; a correction that
+  goes backwards gives later samples smaller stamps than earlier ones. The
+  bridge counts backwards stamps per node (diagnostics), and the stitcher
+  releases such samples at once and counts them as `late` (its 5 s log line
+  and the CSV's `late` column) rather than holding the timeline.
+- **One report per BNO085 image.** The BNO085 driver enables one SH-2
+  report (`BEAR_IMU_REPORT`, default 0x01 accelerometer), on the mesh and on
+  the direct IMU alike; gyro or orientation instead means a rebuild, and
+  both at once is not possible today.
+- **A BNO085 stamp is a poll stamp.** Core 1 notices the chip's `INT` by
+  polling, then applies the SH-2 delay fields; the stamp is as good as that
+  poll interval and the chip's own delay report.
+- **Units for the first seconds.** A board's lines are lost while no host
+  has its port open, and the direct IMU repeats its capability line only
+  every 5 s. Until the first one arrives the bridge uses the default scale
+  for each report, which is right for the default build (0x01, 1/256
+  m/s²) but not for every `BEAR_IMU_REPORT`.
+- **One process per serial port.** Every link opens its port exclusively,
+  so `mesh_monitor.py`, `serial_plotter.py` or `accel_overlay.py` cannot run
+  while the bridge owns the master; stop the bridge first. Auto-detection
+  (`port:=""`) lets go of a port at its first identifying line and retries
+  busy ports, so the two bridges can both auto-detect; naming the ports is
+  still faster.
+- **Lag estimates need motion.** A still bench gives correlation near 0 and
+  `valid: false`; slow rocking gives broad peaks and noisy lags. Short,
+  sharp taps work best.

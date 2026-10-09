@@ -1,0 +1,16 @@
+# How far apart two streams sit on the shared timeline, measured from the
+# signals themselves: the lag that best lines up `other` with `reference`
+# (cross-correlation of the de-meaned acceleration magnitude).
+#
+# lag_us > 0 means `other` is stamped LATE relative to `reference`: the same
+# physical event carries a larger stamp in `other`. Stream ids are
+# "<source>:<node>:<report>", e.g. "direct_imu:0:1" or "bear_ptp:3:1".
+std_msgs/Header header        # stamp = end of the analysed window
+string reference
+string other
+float64 lag_us
+float64 correlation           # peak normalised correlation, 0..1; below ~0.5 the lag is not trustworthy
+float64 window_s
+uint32 reference_samples
+uint32 other_samples
+bool valid
