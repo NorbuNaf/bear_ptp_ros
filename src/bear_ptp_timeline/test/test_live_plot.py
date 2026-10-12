@@ -1,0 +1,185 @@
+"""The live plot: its rolling buffers, its figure (drawn off screen), its node."""
+
+import os
+import random
+
+import pytest
+
+from bear_ptp_timeline.rolling import AGE_SAMPLES, RollingStreams, magnitude, median
+
+NOW = 1_790_000_000_000_000
+
+
+def test_samples_are_placed_by_stamp_and_trimmed_to_the_window():
+    data = RollingStreams(window_s=2.0)
+    # Arrival order is not stamp order; the snapshot is in stamp order.
+    for stamp in (NOW - 500_000, NOW - 1_500_000, NOW - 3_000_000, NOW - 1_000_000):
+        assert data.add_sample("bear_ptp:3:1", stamp, "m/s^2", [0.0, 3.0, 4.0], stamp + 2_500)
+    snap = data.snapshot(NOW)
+    x, v, age_ms = snap["streams"]["bear_ptp:3:1"]
+    assert x == [-1.5, -1.0, -0.5]          # 3 s ago is outside the 2 s window
+    assert v == [5.0, 5.0, 5.0]
+    assert age_ms == pytest.approx(2.5)
+
+
+def test_only_stamped_accelerometers_are_drawn():
+    data = RollingStreams()
+    assert not data.add_sample("bear_ptp:2:129", NOW, "rad/s", [1, 2, 3], NOW)
+    assert not data.add_sample("direct_imu:0:5", NOW, "", [0, 0, 0, 1], NOW)
+    assert not data.add_sample("bear_ptp:3:1", 0, "m/s^2", [0, 0, 9.8], NOW)
+    assert not data.add_sample("bear_ptp:3:1", NOW, "m/s^2", [9.8], NOW)
+    assert data.skipped == 4
+    assert data.snapshot(NOW)["streams"] == {}
+
+
+def test_age_shows_another_hosts_clock_offset():
+    # A stream stamped on a clock 30 ms ahead of this host's, 3 ms in transit:
+    # it arrives "27 ms before it was taken".
+    data = RollingStreams()
+    for i in range(AGE_SAMPLES + 50):
+        stamp = NOW - 1_000_000 + 8_000 * i
+        data.add_sample("direct_imu:0:1", stamp, "m/s^2", [0, 0, 9.8], stamp - 30_000 + 3_000)
+    _, _, age_ms = data.snapshot(NOW)["streams"]["direct_imu:0:1"]
+    assert age_ms == pytest.approx(-27.0)
+
+
+def test_only_valid_lags_are_plotted_but_the_latest_is_kept():
+    data = RollingStreams(lag_history_s=60.0)
+    data.add_alignment("bear_ptp:3:1", NOW - 90_000_000, 120.0, 0.9, True)    # too old
+    data.add_alignment("bear_ptp:3:1", NOW - 4_000_000, -80.0, 0.95, True)
+    data.add_alignment("bear_ptp:3:1", NOW - 2_000_000, 0.0, 0.2, False)
+    snap = data.snapshot(NOW)
+    assert snap["lags"]["bear_ptp:3:1"] == ([-4.0], [-80.0])
+    assert snap["latest_lag"]["bear_ptp:3:1"] == (0.0, 0.2, False)
+
+
+def test_a_stopped_stream_shows_no_age():
+    data = RollingStreams(window_s=2.0)
+    data.add_sample("direct_imu:0:1", NOW - 1_000_000, "m/s^2", [0, 0, 9.8], NOW - 998_000)
+    assert data.snapshot(NOW)["streams"]["direct_imu:0:1"][2] == pytest.approx(2.0)
+    x, _, age_ms = data.snapshot(NOW + 60_000_000)["streams"]["direct_imu:0:1"]
+    assert x == [] and age_ms is None
+
+
+def test_a_backward_step_of_this_hosts_clock_clears_what_was_drawn():
+    data = RollingStreams(window_s=10.0)
+    for i in range(100):
+        stamp = NOW - 1_000_000 + 10_000 * i
+        data.add_sample("bear_ptp:3:1", stamp, "m/s^2", [0, 0, 9.8], stamp + 2_000)
+    data.add_alignment("bear_ptp:3:1", NOW - 1_000_000, 50.0, 0.9, True)
+    assert len(data.snapshot(NOW)["streams"]["bear_ptp:3:1"][0]) == 100
+    stepped = NOW - 60_000_000
+    snap = data.snapshot(stepped)
+    assert data.clock_steps == 1
+    assert snap["streams"]["bear_ptp:3:1"][0] == []
+    assert snap["lags"]["bear_ptp:3:1"] == ([], [])
+    # Small jitter backwards is not a step.
+    data.snapshot(stepped - 500_000)
+    assert data.clock_steps == 1
+
+
+def test_helpers():
+    assert magnitude([3.0, 4.0, 0.0, 99.0]) == 5.0
+    assert median([]) is None
+    assert median([3, 1, 2]) == 2
+    assert median([4, 1, 3, 2]) == 2.5
+    with pytest.raises(ValueError):
+        RollingStreams(window_s=0)
+
+
+def test_figure_draws_streams_and_lags_off_screen():
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from bear_ptp_timeline.live_plot import Figure
+
+    data = RollingStreams(window_s=5.0)
+    for i in range(100):
+        stamp = NOW - 4_000_000 + 40_000 * i
+        data.add_sample("bear_ptp:3:1", stamp, "m/s^2", [0, 0, 9.8 + i % 3], stamp + 2_500)
+        data.add_sample("direct_imu:0:1", stamp + 50_000, "m/s^2", [0, 0, 9.8], stamp)
+    data.add_alignment("bear_ptp:3:1", NOW - 1_000_000, -75.0, 0.98, True)
+    figure = Figure(plt, 5.0, 300.0)
+    try:
+        figure.update(data.snapshot(NOW))
+        figure.fig.canvas.draw()
+        assert set(figure.lines) == {"bear_ptp:3:1", "direct_imu:0:1"}
+        # Same colour for a stream in both panels.
+        assert figure.lag_lines["bear_ptp:3:1"].get_color() == \
+            figure.lines["bear_ptp:3:1"].get_color()
+        labels = [t.get_text() for t in figure.ax.get_legend().get_texts()]
+        assert "bear_ptp:3:1  age +2.5 ms" in labels
+        assert "direct_imu:0:1  age -50.0 ms" in labels
+        # The stream stamped 50 ms "ahead" widens the axis right of now.
+        assert figure.ax.get_xlim()[1] > 0.0
+        lag_labels = [t.get_text() for t in figure.lag_ax.get_legend().get_texts()]
+        assert lag_labels == ["bear_ptp:3:1  -75 µs  r 0.98"]
+    finally:
+        plt.close(figure.fig)
+
+
+def test_a_stream_with_only_invalid_lags_is_in_the_legend():
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from bear_ptp_timeline.live_plot import Figure
+
+    data = RollingStreams()
+    for i in range(5):
+        data.add_alignment("bear_ptp:3:1", NOW - 1_000_000 * i, 0.0, 0.12, False)
+    figure = Figure(plt, 10.0, 300.0)
+    try:
+        figure.update(data.snapshot(NOW))
+        figure.fig.canvas.draw()
+        labels = [t.get_text() for t in figure.lag_ax.get_legend().get_texts()]
+        assert labels == ["bear_ptp:3:1  latest estimate invalid (r 0.12)"]
+    finally:
+        plt.close(figure.fig)
+
+
+# -- the node, under ROS ------------------------------------------------------
+
+@pytest.fixture
+def context():
+    rclpy = pytest.importorskip("rclpy")
+    pytest.importorskip("bear_ptp_msgs.msg")
+    ctx = rclpy.Context()
+    rclpy.init(context=ctx, domain_id=random.Random(os.getpid() + 7).randint(1, 101))
+    yield ctx
+    rclpy.try_shutdown(context=ctx)
+
+
+def test_node_callbacks_fill_the_buffers(context):
+    from bear_ptp_msgs.msg import AlignmentEstimate, SensorSample
+    from bear_ptp_timeline.csvlog import us_to_time_fields
+    from bear_ptp_timeline.live_plot import LivePlot
+
+    node = LivePlot(context=context)
+    try:
+        assert node.inputs == ["/bear_ptp/samples", "/direct_imu/samples"]
+        now = node.now_us()
+        msg = SensorSample()
+        msg.header.stamp.sec, msg.header.stamp.nanosec = us_to_time_fields(now - 1_000_000)
+        msg.source, msg.node, msg.report, msg.unit = "bear_ptp", 3, 1, "m/s^2"
+        msg.values = [0.0, 0.0, 9.8]
+        node.on_sample(msg)
+        est = AlignmentEstimate()
+        est.header.stamp.sec, est.header.stamp.nanosec = us_to_time_fields(now - 2_000_000)
+        est.other, est.lag_us, est.correlation, est.valid = "bear_ptp:3:1", 42.0, 0.9, True
+        node.on_alignment(est)
+        snap = node.snapshot()
+        x, v, age_ms = snap["streams"]["bear_ptp:3:1"]
+        assert len(x) == 1 and -1.5 < x[0] < -0.9 and v == [pytest.approx(9.8)]
+        assert age_ms >= 1000.0       # arrived (here, now) a second after its stamp
+        assert snap["lags"]["bear_ptp:3:1"][1] == [42.0]
+    finally:
+        node.destroy_node()
+
+
+def test_node_refuses_sim_time(context):
+    from rclpy.parameter import Parameter
+    from bear_ptp_timeline.live_plot import LivePlot
+    from bear_ptp_timeline.stitcher import SimTimeRefused
+
+    with pytest.raises(SimTimeRefused):
+        LivePlot(context=context, parameter_overrides=[Parameter("use_sim_time", value=True)])

@@ -81,7 +81,7 @@ design (see `max_delay_s`).
 |---|---|---|
 | `bear_ptp_msgs` | ament_cmake | `SensorSample`, `AlignmentEstimate` |
 | `bear_ptp_bridge` | ament_python | nodes `mesh_bridge` and `direct_imu` |
-| `bear_ptp_timeline` | ament_python | node `stitcher`, script `overlay`, the merge and lag-estimate cores |
+| `bear_ptp_timeline` | ament_python | nodes `stitcher` and `live_plot`, script `overlay`, the merge and lag-estimate cores |
 | `bear_ptp_bringup` | ament_python | launch files and `config/test_setup.yaml`; the end-to-end test |
 
 ## Nodes and topics
@@ -137,6 +137,9 @@ yaml uses them too except where the last column says otherwise.
 | | `window_s`, `period_s`, `max_lag_ms` | 10.0, 2.0, 50 | signal per estimate, time between estimates, lags searched; `test_setup.yaml` sets `window_s` 8.0 |
 | | `csv_path` | `""` | write every released sample to this CSV (`overlay` plots it) |
 | | `inputs_reliable`, `imu_inputs_reliable` | true, false | subscription reliability for `inputs` and `imu_inputs`. A reliable subscriber does not hear a best-effort publisher, and most IMU drivers publish best effort (SensorDataQoS); a best-effort subscriber hears both |
+| `live_plot` | `inputs`, `inputs_reliable` | both sample topics, true | SensorSample topics drawn (m/s² streams), by stamp |
+| | `alignment_topic` | `/timeline/alignment` | lag estimates drawn in the lower panel |
+| | `window_s`, `lag_history_s`, `refresh_hz` | 10.0, 300.0, 5.0 | seconds of signal, seconds of lags, redraws per second |
 | all | `qos_depth`, `reliable` | 1000, true | publisher history and reliability (the bridges' sample topics; the stitcher's `/timeline` and `/timeline/alignment`) |
 
 `max_delay_s` costs latency only while a stream is silent: in steady flow a
@@ -448,13 +451,89 @@ real boards.
    several ms late for a reason that has nothing to do with the clocks.
 6. Plot it: `ros2 run bear_ptp_timeline overlay /tmp/bench.csv --align`.
 
+## Two hosts: the mesh on one, a direct IMU on the other
+
+One host (here the Linux PC) owns the mesh master and runs everything that
+looks at the data; the other (here a Mac) owns only a direct IMU:
+
+| Host | Launch | Publishes |
+|---|---|---|
+| mesh host | `mesh_station.launch.py`: `mesh_bridge`, `stitcher` (CSV), `live_plot` | `/bear_ptp/samples` (stamped on this host's clock); `/timeline` and the CSV, which keep each sample's own stamp, so their direct-IMU rows are on the direct host's clock; `/timeline/alignment` |
+| direct host | `direct_imu.launch.py` | `/direct_imu/samples`, `/direct_imu/imu` (stamped on this host's clock) |
+
+1. Put both on one network that you control (a private router; the PC
+   wired to it if it can be), with the same `ROS_DOMAIN_ID` (and
+   `ROS_LOCALHOST_ONLY=0`, which the pixi environment sets) in every
+   shell on both. Check discovery before any board is involved: `ros2
+   multicast receive` on one and `ros2 multicast send` on the other, then
+   `ros2 topic pub /chatter std_msgs/msg/String "{data: hi}"` on one and
+   `ros2 topic echo /chatter` on the other. On macOS,
+   allow incoming connections for the environment's python if the
+   firewall asks.
+2. On the direct host, flash `Bear_direct_imu` onto the Pico with the
+   second BNO085 (Bear_PTP `README.md`, "Direct IMU on USB"; the `.uf2` can
+   be flashed from either host), bolt that BNO085 to node 3's, and start:
+   ```bash
+   ros2 launch bear_ptp_bringup direct_imu.launch.py port:=/dev/cu.usbmodem<...>
+   ```
+3. On the mesh host:
+   ```bash
+   ros2 launch bear_ptp_bringup mesh_station.launch.py \
+       master_port:=/dev/serial/by-id/usb-Raspberry_Pi_Pico_<serial>-if00 \
+       csv_path:=/tmp/two_host.csv
+   ```
+   The window draws |a| of every accelerometer stream over the last 10 s,
+   placed by acquisition stamp on the x axis "seconds before now on this
+   host's clock", and below it the stitcher's lag of each mesh stream
+   against the direct IMU. `plot:=false` leaves the window out. The port
+   argument is `master_port`; the `port` that `--show-args` also lists
+   belongs to the included `mesh.launch.py` and is overwritten by it.
+4. Afterwards, with the same lag search as the stitcher (overlay's own
+   default is ±50 ms):
+   `ros2 run bear_ptp_timeline overlay /tmp/two_host.csv --align --max-lag-ms 200`.
+
+**Nothing in ROS synchronises the two clocks.** ROS carries each stamp as
+its publisher wrote it, so the direct IMU's stamps are on the direct host's
+clock and the mesh's on the mesh host's. With the two BNO085s bolted
+together, the stitcher's lag is therefore the offset between the two hosts'
+clocks plus the chain's own error (tens of µs on one host). The legend's
+`age` (arrival on the mesh host minus stamp) shows the same offset coarsely
+as it happens: a few ms for a stream from this host; for the other host's
+stream, its latency plus the network minus how far the other host's clock
+is ahead of this one, so it reads smaller than this host's own streams by
+that lead, and negative once the lead exceeds the transit time.
+`mesh_station.launch.py` searches lags of ±200 ms (launch argument
+`max_lag_ms`, which overrides the yaml's value) instead of the one-host
+±50 ms, since two hosts on independent NTP clients can be tens of ms apart;
+a lag outside the search is reported invalid, not found, and the live
+plot's legend says so. To bring the clocks together, the chrony setup in
+[One clock across a PC and a Jetson](#one-clock-across-a-pc-and-a-jetson)
+applies to a Linux client as written; macOS keeps time with its own
+`timed`, and following the PC instead means installing chrony separately
+(e.g. Homebrew) with network time turned off in System Settings, which has
+not been tried. Over Wi-Fi, chrony between the hosts is expected to hold
+a few hundred µs idle and about a millisecond under load, not the tens of
+µs of a cable. Where the tightest agreement matters, put the direct IMU on
+the mesh host.
+
+Run on the simulator on one Linux host as two separate launches
+(`mesh_station.launch.py` on the simulated master, `direct_imu.launch.py`
+on the simulated direct IMU, node errors 3=300 and 2=−200, 2026-10-12):
+node 3 settled at +295 to +339 µs and node 2 at −181 to −231 µs, as with
+`sim_test_setup.launch.py`. Against the real master and node 3 (no direct
+IMU yet) the live plot ran with the bridge and stitcher and all three
+stopped cleanly on Ctrl-C. Not yet run across two hosts.
+
 ## Clock behaviour and known limits
 
-Nothing in this workspace has run on the boards yet. The bridges, the
-stitcher, the direct IMU firmware, the startup and step re-seeding and the
-chrony/PTP setup above have run only against the simulator, on macOS.
-The [hardware test procedure](#hardware-test-procedure) is what will say
-how far the two kinds of stamps really agree.
+On real boards, so far only the mesh side has run: on 2026-10-12 the mesh
+bridge, the stitcher and the live plot ran on Linux against a real master
+and node 3 (node 3 synced within ±40 µs of the master, 127 samples/s, no
+backward stamps). The direct IMU firmware and node, the step re-seeding,
+the two-host setup and the chrony/PTP setup above have run only against
+the simulator (on macOS, and the simulator and tests on Linux too). The
+[hardware test procedure](#hardware-test-procedure) is what will say how
+far the two kinds of stamps really agree.
 
 **The mesh follows the host's clock by seeds, and averages small moves.**
 The mesh bridge seeds the master with `SET_TIME` every 10 s until its fit

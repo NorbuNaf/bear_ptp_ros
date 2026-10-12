@@ -22,6 +22,7 @@ setup(
         "console_scripts": [
             "stitcher = bear_ptp_timeline.stitcher:main",
             "overlay = bear_ptp_timeline.overlay:main",
+            "live_plot = bear_ptp_timeline.live_plot:main",
         ],
     },
 )

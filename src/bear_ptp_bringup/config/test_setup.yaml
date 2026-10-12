@@ -3,7 +3,8 @@
 # (argument `config`), then applies its own arguments on top: the launch
 # files always pass `port` and `csv_path` from their arguments (default ""),
 # so those two values here only matter when this file is handed to
-# `ros2 run ... --ros-args --params-file`.
+# `ros2 run ... --ros-args --params-file`. mesh_station.launch.py also
+# passes the stitcher's `max_lag_ms` (default 200), overriding it here.
 #
 # Numbers may be written with or without a decimal point (60 or 60.0): every
 # node converts them itself. Every stamp in this graph is acquisition time on
@@ -144,9 +145,26 @@ stitcher:
     # Seconds between estimates.
     period_s: 2.0
     # Lags searched, ± milliseconds. A peak at the edge is reported invalid.
+    # mesh_station.launch.py overrides it (argument max_lag_ms, default 200).
     max_lag_ms: 50.0
     # Resampling grid in µs; the peak is refined between grid points, so
     # 500 µs still resolves lags of a few µs.
     grid_us: 500
     qos_depth: 1000
     reliable: true
+
+live_plot:
+  ros__parameters:
+    # SensorSample topics drawn (m/s^2 streams only), placed by their
+    # acquisition stamps. The raw topics rather than /timeline: a plot needs
+    # no ordering, so it need not wait the stitcher's max_delay_s.
+    inputs: ["/bear_ptp/samples", "/direct_imu/samples"]
+    inputs_reliable: true
+    # The stitcher's lag estimates, drawn in the lower panel.
+    alignment_topic: /timeline/alignment
+    # Seconds of signal in the upper panel, of lag estimates in the lower.
+    window_s: 10.0
+    lag_history_s: 300.0
+    # Redraws per second.
+    refresh_hz: 5.0
+    qos_depth: 1000

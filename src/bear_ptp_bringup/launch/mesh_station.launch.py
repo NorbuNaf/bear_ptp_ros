@@ -1,0 +1,73 @@
+"""The mesh host of a two-host setup: mesh bridge, stitcher and live plot.
+
+    ros2 launch bear_ptp_bringup mesh_station.launch.py \
+        master_port:=/dev/serial/by-id/usb-Raspberry_Pi_Pico_<serial>-if00 \
+        csv_path:=/tmp/two_host.csv
+
+The direct IMU runs on the other host, on the same ROS_DOMAIN_ID:
+
+    ros2 launch bear_ptp_bringup direct_imu.launch.py port:=/dev/cu.usbmodem<...>
+
+This host publishes /bear_ptp/samples, stamped on its realtime clock; the
+other publishes /direct_imu/samples, stamped on ITS realtime clock. The
+stitcher here merges both and measures the lag of each mesh accelerometer
+against the direct one. With the two IMUs bolted together that lag is the
+whole chain's error and, above all, how far apart the two hosts' clocks
+are: nothing in ROS synchronises them. The live plot draws every stream by
+its stamp, so that offset is visible as it happens.
+
+max_lag_ms (default 200) widens the stitcher's lag search over the one-host
+default of 50 ms: two hosts on separate NTP clients can be tens of ms
+apart, and a lag outside the search is reported invalid rather than found.
+It overrides the stitcher's max_lag_ms in the config file. plot:=false
+leaves the window out (a host without a display). The port argument is
+master_port: `--show-args` also lists the included mesh.launch.py's
+`port`, which this file overwrites with master_port.
+"""
+
+import os
+
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.conditions import IfCondition
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
+
+
+def generate_launch_description():
+    share = get_package_share_directory("bear_ptp_bringup")
+    config = os.path.join(share, "config", "test_setup.yaml")
+    return LaunchDescription([
+        DeclareLaunchArgument("master_port", default_value="",
+                              description="Bear_PTP master serial port; empty = find node 0"),
+        DeclareLaunchArgument("csv_path", default_value="",
+                              description="write the timeline to this CSV; empty = no CSV"),
+        DeclareLaunchArgument("max_lag_ms", default_value="200",
+                              description="stitcher lag search, ± ms"),
+        DeclareLaunchArgument("plot", default_value="true",
+                              description="open the live plot window"),
+        DeclareLaunchArgument("config", default_value=config,
+                              description="parameter file for every node"),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(os.path.join(share, "launch", "mesh.launch.py")),
+            launch_arguments={"port": LaunchConfiguration("master_port"),
+                              "config": LaunchConfiguration("config")}.items()),
+        Node(
+            package="bear_ptp_timeline", executable="stitcher", name="stitcher",
+            output="screen", emulate_tty=True,
+            parameters=[LaunchConfiguration("config"),
+                        {"csv_path": ParameterValue(LaunchConfiguration("csv_path"),
+                                                    value_type=str),
+                         "max_lag_ms": ParameterValue(LaunchConfiguration("max_lag_ms"),
+                                                      value_type=float)}],
+        ),
+        Node(
+            package="bear_ptp_timeline", executable="live_plot", name="live_plot",
+            output="screen", emulate_tty=True,
+            parameters=[LaunchConfiguration("config")],
+            condition=IfCondition(LaunchConfiguration("plot")),
+        ),
+    ])
