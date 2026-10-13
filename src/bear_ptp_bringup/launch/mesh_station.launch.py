@@ -19,7 +19,10 @@ its stamp, so that offset is visible as it happens.
 max_lag_ms (default 200) widens the stitcher's lag search over the one-host
 default of 50 ms: two hosts on separate NTP clients can be tens of ms
 apart, and a lag outside the search is reported invalid rather than found.
-It overrides the stitcher's max_lag_ms in the config file. plot:=false
+It overrides the stitcher's max_lag_ms in the config file, and its
+reference (default direct_imu:0:1, the direct BNO085's accelerometer;
+direct_imu:0:128 for a direct MPU6050, whose ~5 ms filter delay then
+shows in every lag). plot:=false
 leaves the window out (a host without a display). The port argument is
 master_port: `--show-args` also lists the included mesh.launch.py's
 `port`, which this file overwrites with master_port.
@@ -47,6 +50,9 @@ def generate_launch_description():
                               description="write the timeline to this CSV; empty = no CSV"),
         DeclareLaunchArgument("max_lag_ms", default_value="200",
                               description="stitcher lag search, ± ms"),
+        DeclareLaunchArgument("reference", default_value="direct_imu:0:1",
+                              description="stream the mesh is measured against; "
+                                          "direct_imu:0:128 for a direct MPU6050"),
         DeclareLaunchArgument("plot", default_value="true",
                               description="open the live plot window"),
         DeclareLaunchArgument("config", default_value=config,
@@ -62,7 +68,9 @@ def generate_launch_description():
                         {"csv_path": ParameterValue(LaunchConfiguration("csv_path"),
                                                     value_type=str),
                          "max_lag_ms": ParameterValue(LaunchConfiguration("max_lag_ms"),
-                                                      value_type=float)}],
+                                                      value_type=float),
+                         "reference": ParameterValue(LaunchConfiguration("reference"),
+                                                     value_type=str)}],
         ),
         Node(
             package="bear_ptp_timeline", executable="live_plot", name="live_plot",
