@@ -92,6 +92,7 @@ class RollingStreams:
     def snapshot(self, now_us):
         """What to draw at now_us, trimmed to the windows.
 
+        now_us: the instant every relative time is measured from;
         streams: stream -> (seconds relative to now_us, |a|, median age in
         ms or None), in stamp order; lags: other -> (seconds relative to
         now_us, lag_us), oldest first. A backward step of now_us by more
@@ -122,4 +123,5 @@ class RollingStreams:
             while buf and buf[0][0] < now_us - self.lag_history_us:
                 buf.popleft()
             lags[other] = ([(t - now_us) / 1e6 for t, _, _ in buf], [lag for _, lag, _ in buf])
-        return {"streams": streams, "lags": lags, "latest_lag": dict(self.latest_lag)}
+        return {"now_us": now_us, "streams": streams, "lags": lags,
+                "latest_lag": dict(self.latest_lag)}

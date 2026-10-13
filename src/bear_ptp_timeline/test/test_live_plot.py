@@ -133,6 +133,97 @@ def test_a_stream_with_only_invalid_lags_is_in_the_legend():
         figure.fig.canvas.draw()
         labels = [t.get_text() for t in figure.lag_ax.get_legend().get_texts()]
         assert labels == ["bear_ptp:3:1  latest estimate invalid (r 0.12)"]
+        assert figure.lag_ax.get_ylim() == (-1000.0, 1000.0)
+    finally:
+        plt.close(figure.fig)
+
+
+def test_tick_text_switches_to_ms_and_resolves_the_span():
+    from bear_ptp_timeline.live_plot import tick_text
+    assert tick_text(-7.0, 10.0) == "-7"
+    assert tick_text(-2.5, 3.0) == "-2.5"
+    assert tick_text(-2.3456, 1.0) == "-2346"           # ms from a 1 s span down
+    assert tick_text(-2.3456, 0.02) == "-2346"          # 20 ms span: 2 ms ticks
+    assert tick_text(-2.34567, 0.002) == "-2345.7"      # 2 ms span: 0.2 ms ticks
+    assert tick_text(-2.345678, 0.0002) == "-2345.68"
+
+
+def make_figure(window_s=10.0):
+    matplotlib = pytest.importorskip("matplotlib")
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from bear_ptp_timeline.live_plot import Figure
+    return plt, Figure(plt, window_s, 300.0)
+
+
+def shaken(data, offset_us=0):
+    # Two streams 8 ms apart in time, one with a 1 ms step in its stamps.
+    for i in range(1000):
+        stamp = NOW - 9_000_000 + 8_000 * i
+        data.add_sample("bear_ptp:3:1", stamp, "m/s^2", [0, 0, 9.8 + (i % 7)], stamp + 2_500)
+        data.add_sample("direct_imu:0:1", stamp + offset_us, "m/s^2", [0, 0, 9.8 + (i % 7)],
+                        stamp + 2_500)
+
+
+def test_paused_figure_ignores_new_data_until_resumed():
+    plt, figure = make_figure()
+    try:
+        data = RollingStreams()
+        shaken(data)
+        figure.update(data.snapshot(NOW))
+        before = list(figure.lines["bear_ptp:3:1"].get_xdata())
+        figure.toggle_pause()
+        assert figure.paused and figure.button.label.get_text() == "Resume"
+        assert "PAUSED" in figure.ax.get_title()
+        assert "2026-" in figure.ax.get_xlabel()          # paused: names the instant of 0
+        figure.update(data.snapshot(NOW + 1_000_000))     # a second later: ignored
+        assert list(figure.lines["bear_ptp:3:1"].get_xdata()) == before
+        figure.toggle_pause()
+        figure.update(data.snapshot(NOW + 1_000_000))
+        assert not figure.paused
+        assert list(figure.lines["bear_ptp:3:1"].get_xdata()) != before
+    finally:
+        plt.close(figure.fig)
+
+
+def test_scrolling_pauses_and_zooms_to_a_millisecond_scale():
+    import types
+    plt, figure = make_figure()
+    try:
+        data = RollingStreams()
+        shaken(data, offset_us=1_000)
+        figure.update(data.snapshot(NOW))
+        figure.fig.canvas.draw()
+        up = types.SimpleNamespace(inaxes=figure.ax, xdata=-1.0, button="up")
+        for _ in range(20):                               # 1.5**20: 10 s down to ~3 ms
+            figure._on_scroll(up)
+        assert figure.paused
+        left, right = figure.ax.get_xlim()
+        assert left < -1.0 < right and (right - left) < 0.005
+        assert figure.ax.get_xlabel().startswith("ms ")
+        # The |a| axis was fitted to the few samples in view, not the whole run.
+        low, high = figure.ax.get_ylim()
+        assert high - low < 7.5
+        figure.fig.canvas.draw()                          # ticks render at this scale
+        labels = [t.get_text() for t in figure.ax.get_xticklabels() if t.get_text()]
+        assert labels and all("." in t for t in labels)   # sub-ms resolution
+        down = types.SimpleNamespace(inaxes=figure.ax, xdata=-1.0, button="down")
+        figure._on_scroll(down)
+        assert figure.ax.get_xlim()[1] - figure.ax.get_xlim()[0] > right - left
+    finally:
+        plt.close(figure.fig)
+
+
+def test_space_toggles_pause():
+    import types
+    plt, figure = make_figure()
+    try:
+        figure._on_key(types.SimpleNamespace(key=" "))
+        assert figure.paused
+        figure._on_key(types.SimpleNamespace(key=" "))
+        assert not figure.paused
+        figure._on_key(types.SimpleNamespace(key="x"))
+        assert not figure.paused
     finally:
         plt.close(figure.fig)
 

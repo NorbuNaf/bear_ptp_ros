@@ -17,10 +17,16 @@ Subscribing to the raw sample topics rather than /timeline shows each
 stream as soon as it arrives; the stitcher holds /timeline back by up to
 max_delay_s for ordering, which a plot does not need.
 
+Space (or the Pause button) freezes the window for a closer look; the
+scroll wheel zooms the time axis about the pointer, down to fractions of a
+millisecond (see Figure).
+
 Needs a display (an X11 or Wayland session, or macOS). Like the other
 nodes it refuses use_sim_time: the stamps are on the system clock.
 """
 
+import bisect
+import math
 import signal
 import sys
 import threading
@@ -35,7 +41,7 @@ from rclpy.node import Node
 
 from bear_ptp_msgs.msg import AlignmentEstimate, SensorSample
 
-from .csvlog import stream_id, time_to_us
+from .csvlog import stream_id, time_to_us, utc_text
 from .overlay import COLORS
 from .rolling import RollingStreams
 from .stitcher import SimTimeRefused, coerce_number, qos
@@ -118,28 +124,165 @@ class LivePlot(Node):
             return self.data.snapshot(self.now_us())
 
 
+def tick_text(x_s, span_s):
+    """A time tick in seconds, written for the visible span: in ms below 2 s,
+    with just enough decimals that neighbouring ticks differ (a 2 ms span,
+    0.2 ms ticks, reads -2345.6)."""
+    if span_s < 2.0:
+        decimals = min(3, max(0, math.ceil(-math.log10(span_s * 1e3 / 10))))
+        return "%.*f" % (decimals, x_s * 1e3)
+    decimals = min(3, max(0, math.ceil(-math.log10(span_s / 10))))
+    return "%.*f" % (decimals, x_s)
+
+
 class Figure:
-    """The two panels and their lines, redrawn from a RollingStreams snapshot."""
+    """The two panels and their lines, redrawn from a RollingStreams snapshot.
+
+    Space (or the Pause button) freezes both panels on the last snapshot; so
+    does the scroll wheel over a panel, which zooms its time axis about the
+    pointer, and choosing the toolbar's zoom or pan tool. While paused the
+    data keeps arriving underneath; resuming jumps back to the live window.
+    The upper panel's ticks switch to milliseconds below a 2 s span, and its
+    |a| axis rescales to what is visible, so a few-ms stretch can be read to
+    a fraction of a millisecond.
+    """
+
+    ZOOM_STEP = 1.5           # per scroll notch
 
     def __init__(self, plt, window_s, lag_history_s):
+        from matplotlib.ticker import AutoMinorLocator, FuncFormatter
+        from matplotlib.widgets import Button
+
         self.window_s = window_s
         self.lag_history_s = lag_history_s
+        self.paused = False
+        self.snap_now_us = None
         self.fig, (self.ax, self.lag_ax) = plt.subplots(
             2, 1, figsize=(12, 7), gridspec_kw={"height_ratios": [3, 2]},
             constrained_layout=True)
         self.lines = {}
         self.lag_lines = {}
-        self.ax.set_xlabel("seconds before now on this host's clock (acquisition stamp)")
         self.ax.set_ylabel("|a| (m/s²)")
-        self.ax.set_title("Acceleration magnitude per stream, by acquisition stamp")
         self.lag_ax.set_xlabel("seconds before now (end of each estimate's window)")
         self.lag_ax.set_ylabel("lag (µs)")
         self.lag_ax.set_title("Stitcher lag against the reference (positive = stamped late)")
         self.lag_ax.axhline(0.0, color="#8c8c8c", linewidth=0.8)
         for ax in (self.ax, self.lag_ax):
             ax.grid(True, color="#d9d9d9", linewidth=0.6)
+            ax.grid(True, which="minor", color="#efefef", linewidth=0.4)
+            ax.xaxis.set_minor_locator(AutoMinorLocator())
             for side in ("top", "right"):
                 ax.spines[side].set_visible(False)
+        self.ax.xaxis.set_major_formatter(FuncFormatter(
+            lambda x, pos: tick_text(x, self._span(self.ax))))
+        self.ax.callbacks.connect("xlim_changed", lambda ax: self._label_time_axis())
+        self._label_time_axis()
+        self._set_title()
+
+        button_ax = self.fig.add_axes([0.005, 0.955, 0.075, 0.04])
+        button_ax.set_in_layout(False)
+        self.button = Button(button_ax, "Pause")
+        self.button.on_clicked(lambda event: self.toggle_pause())
+        self.fig.canvas.mpl_connect("key_press_event", self._on_key)
+        self.fig.canvas.mpl_connect("scroll_event", self._on_scroll)
+
+    @staticmethod
+    def _span(ax):
+        left, right = ax.get_xlim()
+        return max(abs(right - left), 1e-9)
+
+    def _label_time_axis(self):
+        unit = "ms" if self._span(self.ax) < 2.0 else "s"
+        if self.paused and self.snap_now_us is not None:
+            where = "before %s (this host's clock)" % utc_text(self.snap_now_us)
+        else:
+            where = "before now on this host's clock"
+        self.ax.set_xlabel("%s %s, by acquisition stamp" % (unit, where))
+
+    def _set_title(self):
+        self.ax.set_title(
+            "Acceleration magnitude per stream, by acquisition stamp" +
+            ("   [PAUSED: space or button to resume; scroll or toolbar to zoom]"
+             if self.paused else "   [space: pause; scroll: zoom]"))
+
+    # -- pause and zoom ------------------------------------------------------------
+
+    def pause(self):
+        if self.paused:
+            return
+        self.paused = True
+        self.button.label.set_text("Resume")
+        self._set_title()
+        self._label_time_axis()
+        toolbar = getattr(self.fig.canvas, "toolbar", None)
+        if toolbar is not None:
+            # The toolbar's Home/Back then return to this frozen view.
+            toolbar.update()
+            toolbar.push_current()
+        self.fig.canvas.draw_idle()
+
+    def resume(self):
+        if not self.paused:
+            return
+        toolbar = getattr(self.fig.canvas, "toolbar", None)
+        if toolbar is not None:
+            # Leave the zoom or pan tool, or it would pause again at once.
+            mode = str(getattr(toolbar, "mode", ""))
+            if mode == "zoom rect":
+                toolbar.zoom()
+            elif mode == "pan/zoom":
+                toolbar.pan()
+            toolbar.update()
+        self.paused = False
+        self.button.label.set_text("Pause")
+        self._set_title()
+        self.fig.canvas.draw_idle()
+
+    def toggle_pause(self):
+        self.resume() if self.paused else self.pause()
+
+    def check_toolbar(self):
+        """Choosing the toolbar's zoom or pan tool pauses: the live refresh
+        would otherwise undo every zoom a moment later."""
+        toolbar = getattr(self.fig.canvas, "toolbar", None)
+        if toolbar is not None and str(getattr(toolbar, "mode", "")):
+            self.pause()
+
+    def _on_key(self, event):
+        if event.key == " ":
+            self.toggle_pause()
+
+    def _on_scroll(self, event):
+        if event.inaxes not in (self.ax, self.lag_ax) or event.xdata is None:
+            return
+        self.pause()
+        self.zoom(event.inaxes, event.xdata,
+                  1 / self.ZOOM_STEP if event.button == "up" else self.ZOOM_STEP)
+
+    def zoom(self, ax, centre, factor):
+        """Scale ax's time span by factor about centre, then fit |a| to it."""
+        left, right = ax.get_xlim()
+        ax.set_xlim(centre - (centre - left) * factor, centre + (right - centre) * factor)
+        self.fit_y(ax)
+        self.fig.canvas.draw_idle()
+
+    def fit_y(self, ax):
+        """The y range of what lies inside the visible time span (lines are
+        drawn between samples, so the samples just outside count too)."""
+        left, right = ax.get_xlim()
+        low, high = math.inf, -math.inf
+        for line in ax.get_lines():
+            x, y = line.get_xdata(), line.get_ydata()
+            if len(x) < 1 or len(x) != len(y):
+                continue
+            first = max(0, bisect.bisect_left(x, left) - 1)
+            last = min(len(x), bisect.bisect_right(x, right) + 1)
+            if first < last:
+                low = min(low, min(y[first:last]))
+                high = max(high, max(y[first:last]))
+        if low <= high:
+            pad = max(0.05 * (high - low), 1e-3)
+            ax.set_ylim(low - pad, high + pad)
 
     def _line(self, ax, lines, key):
         line = lines.get(key)
@@ -156,6 +299,10 @@ class Figure:
         return line
 
     def update(self, snap):
+        """Redraw from snap; nothing changes while paused."""
+        if self.paused:
+            return
+        self.snap_now_us = snap["now_us"]
         right = 0.0
         for stream, (x, v, age_ms) in sorted(snap["streams"].items()):
             line = self._line(self.ax, self.lines, stream)
@@ -178,8 +325,13 @@ class Figure:
             line.set_label("%s  %+.0f µs  r %.2f" % (other, lag, corr) if valid else
                            "%s  latest estimate invalid (r %.2f)" % (other, corr))
         self.lag_ax.set_xlim(-self.lag_history_s, 0.0)
-        self.lag_ax.relim()
-        self.lag_ax.autoscale_view(scalex=False)
+        if any(len(line.get_xdata()) for line in self.lag_lines.values()):
+            self.lag_ax.relim()
+            self.lag_ax.autoscale_view(scalex=False)
+        else:
+            # Nothing valid yet: a sensible range, not one autoscaled around
+            # the zero line alone (±1e-17).
+            self.lag_ax.set_ylim(-1000.0, 1000.0)
 
         for ax, lines in ((self.ax, self.lines), (self.lag_ax, self.lag_lines)):
             if lines:
@@ -238,8 +390,10 @@ def main(args=None):
         if stop or not rclpy.ok():
             plt.close(figure.fig)
             return
-        figure.update(node.snapshot())
-        figure.fig.canvas.draw_idle()
+        figure.check_toolbar()
+        if not figure.paused:
+            figure.update(node.snapshot())
+            figure.fig.canvas.draw_idle()
 
     timer = figure.fig.canvas.new_timer(interval=int(1000 / node.refresh_hz))
     timer.add_callback(refresh)

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  Fast DDS profile for the two-host setup on the private router (192.168.1.0/24).
+
+  ROS 2 on this host uses only the router network (not the campus Wi-Fi it is
+  also on) and announces itself straight to the other host (unicast) as well
+  as by multicast: routers often drop multicast from a wired host to Wi-Fi
+  clients, after which the other host forgets this one's subscribers within
+  seconds and stops sending to them.
+
+  Use it in every shell that runs ROS on this host:
+      export FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/config/fastdds_lan.xml
+  On the other host, the same file with the two addresses swapped.
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>lan_udp</transport_id>
+      <type>UDPv4</type>
+      <interfaceWhiteList>
+        <address>192.168.1.27</address>  <!-- this host on the router -->
+      </interfaceWhiteList>
+      <!-- Unicast discovery tries this many participants per peer address:
+           every ROS process is one (bridges, stitcher, plot, CLI tools). -->
+      <maxInitialPeersRange>32</maxInitialPeersRange>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="lan_participant" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>lan_udp</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+      <builtin>
+        <initialPeersList>
+          <locator><udpv4><address>192.168.1.73</address></udpv4></locator>  <!-- the other host -->
+          <locator><udpv4><address>192.168.1.27</address></udpv4></locator>  <!-- this host's own processes -->
+          <locator><udpv4><address>239.255.0.1</address></udpv4></locator>  <!-- multicast as well -->
+        </initialPeersList>
+      </builtin>
+    </rtps>
+  </participant>
+</profiles>

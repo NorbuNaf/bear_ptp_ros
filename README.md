@@ -467,7 +467,16 @@ looks at the data; the other (here a Mac) owns only a direct IMU:
    shell on both. Check discovery before any board is involved: `ros2
    multicast receive` on one and `ros2 multicast send` on the other, then
    `ros2 topic pub /chatter std_msgs/msg/String "{data: hi}"` on one and
-   `ros2 topic echo /chatter` on the other. On macOS,
+   `ros2 topic echo /chatter` on the other. If the other host's topics
+   show up but its data stops after a few seconds (a fresh subscriber
+   gets one burst, then nothing), the router is dropping multicast to the
+   Wi-Fi host, which then forgets this host's subscribers. Give ROS on the
+   mesh host the unicast profile in `config/fastdds_lan.xml` (edit the two
+   addresses first): `export
+   FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/config/fastdds_lan.xml` in every
+   shell there. Measured 2026-10-12, PC wired and Mac on Wi-Fi: without it
+   the Mac's stream stopped within 1–20 s of every start; with it on the
+   PC alone, 200 samples/s steady. On macOS,
    allow incoming connections for the environment's python if the
    firewall asks.
 2. On the direct host, flash `Bear_direct_imu` onto the Pico with the
@@ -485,7 +494,13 @@ looks at the data; the other (here a Mac) owns only a direct IMU:
    The window draws |a| of every accelerometer stream over the last 10 s,
    placed by acquisition stamp on the x axis "seconds before now on this
    host's clock", and below it the stitcher's lag of each mesh stream
-   against the direct IMU. `plot:=false` leaves the window out. The port
+   against the direct IMU. Space or the Pause button freezes both panels
+   (data keeps arriving underneath; resuming jumps back to live); the
+   scroll wheel zooms the time axis about the pointer, and the ticks turn
+   to milliseconds below a 2 s span, so an offset of a millisecond between
+   two streams' copies of one tap can be read off directly. Zooming with
+   the wheel or the toolbar pauses on its own. `plot:=false` leaves the
+   window out. The port
    argument is `master_port`; the `port` that `--show-args` also lists
    belongs to the included `mesh.launch.py` and is overwritten by it.
 4. Afterwards, with the same lag search as the stitcher (overlay's own
