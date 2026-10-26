@@ -11,7 +11,8 @@ setup(
         ("share/" + package_name, ["package.xml"]),
     ],
     # bear_ptp_host (the boards' protocol, links and clock fits) is not a ROS
-    # package: the pixi environment installs it from ../Bear_PTP/host.
+    # package: the pixi environment installs it from ../Bear_PTP/host, and
+    # the Raspberry Pi's container puts that directory on PYTHONPATH.
     install_requires=["setuptools"],
     zip_safe=True,
     maintainer="NorbuNaf",

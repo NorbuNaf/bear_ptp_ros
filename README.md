@@ -6,7 +6,7 @@
                               chrony  or  linuxptp (ptp4l + phc2sys)
                                             │
                       ┌─────────── host CLOCK_REALTIME ───────────┐
-                      │   (each PC / Jetson, disciplined to it)   │
+                      │  (the PC and the Pi, disciplined to it)   │
                       │                     │                     │
            (a) SET_TIME seeds         (b) PING round trips   (c) ROS stamps
                       │                     │                     │
@@ -33,6 +33,12 @@ sensors on the same body really are.
 It needs the Bear_PTP checkout next to it (`../Bear_PTP`): the firmware, and
 `host/bear_ptp_host`, the Python package that speaks the boards' USB
 protocol. The ROS nodes are thin wrappers around that package.
+
+It runs on two machines on one private router: a Linux PC (pixi
+environment) that owns the mesh master and runs the stitcher and live plot,
+and a Raspberry Pi 4 that runs ROS 2 Humble in Docker and owns the direct
+IMU. Either can also run everything on its own. See [Install](#install) and
+[Two hosts](#two-hosts-the-mesh-on-the-pc-the-direct-imu-on-the-pi).
 
 ## Why the stamps are acquisition times
 
@@ -147,8 +153,8 @@ sample waits for the slowest stream's newest stamp, a few ms. During a
 RECAL halt the other streams wait up to about 1 s, and an unplugged board
 holds them back for `source_timeout_s` once.
 
-**Port auto-detection** (`port:=""`): each bridge probes the Raspberry Pi
-USB ports and lets a port go at the first line that says what the board is
+**Port auto-detection** (`port:=""`): each bridge probes the Pico USB ports
+(RP2040 vendor ID 0x2E8A) and lets a port go at the first line that says what the board is
 (a master's, a child's or a direct IMU's status), so a bridge that probes
 the other bridge's board holds it for about a second at most. A port open
 in another process counts as busy, not absent: when nothing was found but a
@@ -158,37 +164,55 @@ auto-detect at the same time, and `test_setup.launch.py` logs a note when
 both ports are empty. Naming the ports (`/dev/serial/by-id/...`) is still
 faster and never picks the wrong board.
 
-## One clock across a PC and a Jetson
+## One clock across the PC and the Raspberry Pi
 
 Each host stamps on its own realtime clock, so two hosts agree only as well
-as their clocks do. Put both on one source. Pick one machine — usually the
-PC, which can reach NTP or a GPS — as the server; the other follows it over
-the LAN. Whatever the PC's own clock follows (NTP pool, GPS, a site PTP
-grandmaster) is then the single source for the whole system.
+as their clocks do. Put both on one source. The PC, which can reach NTP or
+a GPS, is the server; the Pi follows it over the LAN. Whatever the PC's own
+clock follows (NTP pool, GPS, a site PTP grandmaster) is then the single
+source for the whole system.
+
+**On the Pi, the clock is the Pi's operating system's, not the
+container's.** A container shares the kernel's `CLOCK_REALTIME` and cannot
+set it, so chrony runs on the Pi's own OS (Raspberry Pi OS or Ubuntu),
+never in the ROS container, and the container's stamps follow it. A Pi 4
+has no battery-backed clock: it boots on a saved or wrong time, and its
+stamps are useless until chrony has synchronised. If the Pi is more than
+5 s off the PC, the stitcher on the PC drops every direct sample as
+`future` (or releases them all as `stale`, if behind), and its 5 s stats
+line says so.
 
 ### chrony (any NIC, tens of µs on a quiet LAN)
 
-On the PC (server), `/etc/chrony/chrony.conf`, keeping its upstream lines:
+The addresses below are the router's 192.168.1.0/24 with the PC at
+192.168.1.27; use yours. On the PC (server), `/etc/chrony/chrony.conf`,
+keeping its upstream lines:
 
 ```
-allow 192.168.10.0/24      # the robot LAN
+allow 192.168.1.0/24       # the router's LAN
 local stratum 10           # keep serving the LAN if upstream is lost
 hwtimestamp *              # use NIC timestamps where the driver has them
 ```
 
-On the Jetson (client), replace the `pool`/`server` lines with:
+On the Pi (client; `sudo apt install chrony` on its OS, which replaces
+systemd-timesyncd), replace the `pool`/`server` lines with:
 
 ```
-server 192.168.10.1 iburst minpoll 0 maxpoll 2 xleave
+server 192.168.1.27 iburst minpoll 0 maxpoll 2 xleave
 makestep 0.1 3             # step only while starting; slew afterwards
-hwtimestamp *
 ```
+
+The Pi 4's Ethernet does not timestamp in hardware (`ethtool -T eth0` lists
+software modes only), so the client has no `hwtimestamp` line.
 
 `minpoll 0 maxpoll 2` polls every 1–4 s, which a LAN can afford and which
 follows a drifting crystal closely; `xleave` (interleaved mode, both ends
 chrony) takes the server's transmit timestamp after the packet left.
-Disable any other time daemon on the client (`systemctl disable --now
-systemd-timesyncd`) so only chrony steers the clock. Restart chrony on
+Make sure no other time daemon steers the client's clock: installing
+chrony removes systemd-timesyncd on Debian and Ubuntu, and nothing else
+(`ntpd`, `ntpdate`) may run. If the PC runs a
+firewall, allow UDP 123 from the Pi (`sudo ufw allow from 192.168.1.0/24 to
+any port 123 proto udp`). Restart chrony on
 both (`sudo systemctl restart chrony`), then check on the client:
 
 ```
@@ -198,7 +222,10 @@ chronyc sources -v         # the server should be marked '*'
 
 ### linuxptp (hardware timestamping, single µs)
 
-Where both NICs timestamp in hardware, PTP does better. Check with
+Not for the Pi 4, whose Ethernet has no hardware timestamping; this is for
+a client that has it, such as a Jetson Orin (a Pi 5 or a Compute Module 4
+also has a PTP clock). Where both NICs timestamp in hardware, PTP does
+better. Check with
 `ethtool -T <iface>`: it needs `hardware-transmit`, `hardware-receive` and a
 `PTP Hardware Clock` index. The Jetson Orin's eqos Ethernet MAC has them
 (`ethtool -i <iface>` names the driver, so you can tell which interface it
@@ -269,13 +296,19 @@ as you go.
 
 ### ROS across two machines
 
-Both hosts need the same `ROS_DOMAIN_ID` and DDS multicast on the LAN.
-The pixi environment sets `ROS_LOCALHOST_ONLY=0`; set it on a native
-install too if it is not already.
+Both hosts need the same `ROS_DOMAIN_ID` and DDS multicast on the LAN, and
+the same middleware: the pixi environment and the Pi's container both set
+`ROS_LOCALHOST_ONLY=0` and `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`; set them
+on a native install too. The Pi's container uses the Pi's network directly
+(`network_mode: host`); on Docker's default bridge network the PC would
+never see its topics. If the PC runs ufw, allow the DDS ports of your
+`ROS_DOMAIN_ID` from the Pi, UDP 7400 + 250·d to 7649 + 250·d for domain d
+(domain 0: `sudo ufw allow from 192.168.1.0/24 proto udp to any port
+7400:7649`), and UDP 49150 for the `ros2 multicast` check below.
 
 ## Install
 
-### pixi (macOS or Linux, no system ROS)
+### pixi (the Linux PC; macOS too; no system ROS)
 
 ```bash
 curl -fsSL https://pixi.sh/install.sh | bash   # once; installs ~/.pixi/bin/pixi
@@ -293,6 +326,69 @@ in the environment with the workspace sourced:
 ```bash
 pixi run bash -c 'source install/setup.bash && ros2 launch bear_ptp_bringup test_setup.launch.py ...'
 ```
+
+### Raspberry Pi 4 (Docker)
+
+The Pi runs ROS 2 Humble in a container built from `docker/`: the official
+`ros:humble-ros-base` image plus pyserial, numpy and the test tools. Both
+checkouts are mounted into it and the workspace is built inside it, so a
+`git pull` on the Pi needs a rebuild of the workspace, not of the image.
+It needs a 64-bit OS (`uname -m` says `aarch64`; the ROS images have no
+32-bit Arm build) and Docker with the compose plugin.
+
+```bash
+# on the Pi, once; clone, do not copy: build/ install/ from the PC or a Mac
+# do not work here
+git clone https://github.com/NorbuNaf/Bear_PTP.git
+git clone https://github.com/NorbuNaf/bear_ptp_ros.git
+cd bear_ptp_ros/docker
+cp .env.example .env                     # ROS_DOMAIN_ID, DIRECT_PORT, ...
+docker compose build                     # the image
+docker compose run --rm bear_ptp build   # colcon build of the workspace
+docker compose up                        # direct_imu.launch.py on DIRECT_PORT
+```
+
+In another shell, `docker compose exec bear_ptp bash` opens a shell in the
+running container with ROS and the workspace sourced (`ros2 topic echo
+/diagnostics`, ...). `docker compose run --rm bear_ptp <command>` runs
+anything else in a fresh one: `... bash` for a shell, `... test` for the
+whole test suite, or another launch file, e.g. `... ros2 launch
+bear_ptp_bringup test_setup.launch.py` to run everything on the Pi.
+`docker compose up -d` runs in the background; add `restart:
+unless-stopped` to `compose.yaml` to start it with the Pi.
+
+What `compose.yaml` does, and why:
+
+- **Serial ports.** It mounts the Pi's `/dev` and allows the CDC-ACM
+  serial devices (major 166), rather than passing one `/dev/ttyACM0`: a
+  Pico that resets or is replugged comes back under a new name, which a
+  single passed-in device would never show. `/dev/serial/by-id/` (kept by
+  the Pi's udev) is then visible inside, and auto-detection works as on any
+  Linux host. If ModemManager runs on the Pi, it may probe a new
+  `/dev/ttyACM*` and garble the first lines; disable it (`sudo systemctl
+  disable --now ModemManager`).
+- **Network.** `network_mode: host`, see [ROS across two
+  machines](#ros-across-two-machines). With `DDS_THIS_IP` and `DDS_PEER_IP`
+  set in `.env`, every process in the container uses the unicast profile
+  from `scripts/fastdds_profile.sh` (see [Two
+  hosts](#two-hosts-the-mesh-on-the-pc-the-direct-imu-on-the-pi)).
+- **Python.** The image's python is 3.10 (the pixi environment's is 3.11).
+  `bear_ptp_host` comes from the mounted `Bear_PTP/host` on `PYTHONPATH`,
+  so it is editable and needs no pip. colcon's `build/`, `install/` and
+  `log/` live in Docker volumes (`docker compose down -v` deletes them);
+  the checkout gets only empty, root-owned mountpoints of those names, to
+  remove (`sudo rm -r build install log`) before any build outside Docker
+  in that checkout.
+- **Stopping.** `docker compose stop` sends SIGINT, as Ctrl-C does, so the
+  nodes close their ports.
+- **Clock.** The container uses the Pi's clock: run chrony on the Pi's OS
+  ([One clock](#one-clock-across-the-pc-and-the-raspberry-pi)) and start
+  the container only once `chronyc tracking` has settled.
+
+The Docker setup has not been run on a Pi yet. `docker compose run --rm
+bear_ptp test` runs every suite there, but the end-to-end test's limits
+(a 48 s deadline, ±80 µs) were set on faster machines and may fail on a
+Pi 4 for that reason alone; the PC's result is the one to trust.
 
 ### Native ROS Humble (Ubuntu 22.04, or JetPack 6 on a Jetson)
 
@@ -316,9 +412,10 @@ through `/bin/sh`, which System Integrity Protection starts without
 `DYLD_LIBRARY_PATH`, so the message libraries do not load. `pixi run test`
 (`scripts/test_all.sh`) runs pytest per package instead, on both.
 
-Serial ports: `/dev/ttyACM*` on Linux, `/dev/cu.usbmodem*` on macOS. The
-names move between boots; `/dev/serial/by-id/usb-Raspberry_Pi_Pico_<serial>-if00`
-does not, and is the one to put in a launch command.
+Serial ports: `/dev/ttyACM*` on Linux (the PC, and the Pi inside its
+container), `/dev/cu.usbmodem*` on macOS. The names move between boots;
+`/dev/serial/by-id/usb-Raspberry_Pi_Pico_<serial>-if00` does not, and is
+the one to put in a launch command.
 
 ## Running against the simulator
 
@@ -451,40 +548,51 @@ real boards.
    several ms late for a reason that has nothing to do with the clocks.
 6. Plot it: `ros2 run bear_ptp_timeline overlay /tmp/bench.csv --align`.
 
-## Two hosts: the mesh on one, a direct IMU on the other
+## Two hosts: the mesh on the PC, the direct IMU on the Pi
 
-One host (here the Linux PC) owns the mesh master and runs everything that
-looks at the data; the other (here a Mac) owns only a direct IMU:
+The Linux PC owns the mesh master and runs everything that looks at the
+data (and has the display the live plot needs); the Raspberry Pi 4 owns
+only the direct IMU, in its ROS container:
 
 | Host | Launch | Publishes |
 |---|---|---|
-| mesh host | `mesh_station.launch.py`: `mesh_bridge`, `stitcher` (CSV), `live_plot` | `/bear_ptp/samples` (stamped on this host's clock); `/timeline` and the CSV, which keep each sample's own stamp, so their direct-IMU rows are on the direct host's clock; `/timeline/alignment` |
-| direct host | `direct_imu.launch.py` | `/direct_imu/samples`, `/direct_imu/imu` (stamped on this host's clock) |
+| mesh host: the PC (pixi) | `mesh_station.launch.py`: `mesh_bridge`, `stitcher` (CSV), `live_plot` | `/bear_ptp/samples` (stamped on the PC's clock); `/timeline` and the CSV, which keep each sample's own stamp, so their direct-IMU rows are on the Pi's clock; `/timeline/alignment` |
+| direct host: the Pi (Docker) | `direct_imu.launch.py`, the container's default command | `/direct_imu/samples`, `/direct_imu/imu` (stamped on the Pi's clock) |
 
-1. Put both on one network that you control (a private router; the PC
-   wired to it if it can be), with the same `ROS_DOMAIN_ID` (and
-   `ROS_LOCALHOST_ONLY=0`, which the pixi environment sets) in every
-   shell on both. Check discovery before any board is involved: `ros2
-   multicast receive` on one and `ros2 multicast send` on the other, then
-   `ros2 topic pub /chatter std_msgs/msg/String "{data: hi}"` on one and
-   `ros2 topic echo /chatter` on the other. If the other host's topics
+1. Put both on one network that you control (a private router; both wired
+   to it if they can be), with the same `ROS_DOMAIN_ID` in every shell on
+   the PC and in the Pi's `docker/.env`. Set up chrony on both
+   ([One clock](#one-clock-across-the-pc-and-the-raspberry-pi)) and wait
+   for it to settle on the Pi. Check discovery before any board is
+   involved: `ros2 multicast receive` on one and `ros2 multicast send` on
+   the other (on the Pi, inside `docker compose run --rm bear_ptp bash`),
+   then `ros2 topic pub /chatter std_msgs/msg/String "{data: hi}"` on one
+   and `ros2 topic echo /chatter` on the other. If the other host's topics
    show up but its data stops after a few seconds (a fresh subscriber
-   gets one burst, then nothing), the router is dropping multicast to the
-   Wi-Fi host, which then forgets this host's subscribers. Give ROS on the
-   mesh host the unicast profile in `config/fastdds_lan.xml` (edit the two
-   addresses first): `export
-   FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/config/fastdds_lan.xml` in every
-   shell there. Measured 2026-10-12, PC wired and Mac on Wi-Fi: without it
-   the Mac's stream stopped within 1–20 s of every start; with it on the
-   PC alone, 200 samples/s steady. On macOS,
-   allow incoming connections for the environment's python if the
-   firewall asks.
-2. On the direct host, flash `Bear_direct_imu` onto the Pico with the
-   second BNO085 (Bear_PTP `README.md`, "Direct IMU on USB"; the `.uf2` can
-   be flashed from either host), bolt that BNO085 to node 3's, and start:
+   gets one burst, then nothing), the router is dropping multicast to a
+   Wi-Fi host, which then forgets the other's subscribers. Give ROS the
+   unicast profile from `scripts/fastdds_profile.sh`: on the PC,
    ```bash
-   ros2 launch bear_ptp_bringup direct_imu.launch.py port:=/dev/cu.usbmodem<...>
+   mkdir -p config
+   scripts/fastdds_profile.sh <PC IP> <Pi IP> > config/fastdds_pc.xml
+   export FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/config/fastdds_pc.xml   # in every shell
    ```
+   and on the Pi `DDS_THIS_IP=<Pi IP>` and `DDS_PEER_IP=<PC IP>` in
+   `docker/.env`. Measured 2026-10-12 with a Mac in the Pi's place, PC
+   wired and Mac on Wi-Fi: without the profile the Mac's stream stopped
+   within 1–20 s of every start; with it on the PC alone, 200 samples/s
+   steady. Two wired hosts should not need it. Give both hosts fixed
+   addresses (DHCP reservations on the router), since the profile and
+   chrony name them.
+2. Flash `Bear_direct_imu` onto the Pico with the second BNO085 (Bear_PTP
+   `README.md`, "Direct IMU on USB"; flash the `.uf2` from the PC), plug it
+   into the Pi, bolt that BNO085 to node 3's, and start, from
+   `bear_ptp_ros/docker` on the Pi:
+   ```bash
+   docker compose up        # port from DIRECT_PORT in .env; empty = find it
+   ```
+   `ls /dev/serial/by-id/` on the Pi gives the name to put in
+   `DIRECT_PORT` (`/dev/serial/by-id/usb-Raspberry_Pi_Pico_<serial>-if00`).
 3. On the mesh host:
    ```bash
    ros2 launch bear_ptp_bringup mesh_station.launch.py \
@@ -521,15 +629,12 @@ that lead, and negative once the lead exceeds the transit time.
 `max_lag_ms`, which overrides the yaml's value) instead of the one-host
 ±50 ms, since two hosts on independent NTP clients can be tens of ms apart;
 a lag outside the search is reported invalid, not found, and the live
-plot's legend says so. To bring the clocks together, the chrony setup in
-[One clock across a PC and a Jetson](#one-clock-across-a-pc-and-a-jetson)
-applies to a Linux client as written; macOS keeps time with its own
-`timed`, and following the PC instead means installing chrony separately
-(e.g. Homebrew) with network time turned off in System Settings, which has
-not been tried. Over Wi-Fi, chrony between the hosts is expected to hold
-a few hundred µs idle and about a millisecond under load, not the tens of
-µs of a cable. Where the tightest agreement matters, put the direct IMU on
-the mesh host.
+plot's legend says so. To bring the clocks together, set up chrony as in
+[One clock across the PC and the Raspberry Pi](#one-clock-across-the-pc-and-the-raspberry-pi),
+on the Pi's own OS. Over Wi-Fi, chrony between the hosts is expected to
+hold a few hundred µs idle and about a millisecond under load, not the
+tens of µs of a cable; wire the Pi. Where the tightest agreement matters,
+put the direct IMU on the mesh host.
 
 Run on the simulator on one Linux host as two separate launches
 (`mesh_station.launch.py` on the simulated master, `direct_imu.launch.py`
@@ -537,7 +642,8 @@ on the simulated direct IMU, node errors 3=300 and 2=−200, 2026-10-12):
 node 3 settled at +295 to +339 µs and node 2 at −181 to −231 µs, as with
 `sim_test_setup.launch.py`. Against the real master and node 3 (no direct
 IMU yet) the live plot ran with the bridge and stitcher and all three
-stopped cleanly on Ctrl-C. Not yet run across two hosts.
+stopped cleanly on Ctrl-C. Run across two hosts only with a Mac in the
+Pi's place; not yet with the Pi.
 
 ## Clock behaviour and known limits
 
@@ -547,6 +653,10 @@ and node 3 (node 3 synced within ±40 µs of the master, 127 samples/s, no
 backward stamps). The direct IMU firmware and node, the step re-seeding,
 the two-host setup and the chrony/PTP setup above have run only against
 the simulator (on macOS, and the simulator and tests on Linux too). The
+Raspberry Pi's Docker setup has not run yet. On the Pi, check the direct
+node's clock fit in `/diagnostics` on the first run: it publishes nothing
+until the fit's residual is under 100 µs (`clock_max_rms_us`), and a Pi 4's
+USB round trips have not been measured. The
 [hardware test procedure](#hardware-test-procedure) is what will say how
 far the two kinds of stamps really agree.
 

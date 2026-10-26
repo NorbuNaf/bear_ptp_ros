@@ -43,7 +43,8 @@ def _setup(context):
     noise = LaunchConfiguration("sim_noise").perform(context).strip()
 
     # The interpreter running this launch file is the one with bear_ptp_host
-    # installed (the pixi env, or the python3 that pip installed it into).
+    # installed (the pixi env, the python3 that pip installed it into, or the
+    # Pi container's python3 with it on PYTHONPATH, which the child inherits).
     cmd = [sys.executable, "-u", "-m", "bear_ptp_host.sim", "--link-dir", link_dir,
            "--direct-error=" + direct_error, "--seed=" + seed]
     if noise:

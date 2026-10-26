@@ -35,10 +35,13 @@ matplotlib-base = "*"
 
 [activation.env]
 ROS_LOCALHOST_ONLY = "0"
+# The Raspberry Pi's container (docker/) sets the same: both ends on Fast DDS.
+RMW_IMPLEMENTATION = "rmw_fastrtps_cpp"
 
 [tasks]
 # ROS's CMake chain (python_cmake_module + FindPython) cannot find the
-# environment's interpreter on its own on macOS, so it is passed explicitly.
+# environment's interpreter on its own on macOS, so it is passed explicitly
+# (harmless on Linux). The Raspberry Pi builds in Docker instead: docker/.
 build = "colcon build --symlink-install --cmake-args -DPython_EXECUTABLE=$CONDA_PREFIX/bin/python -DPython3_EXECUTABLE=$CONDA_PREFIX/bin/python -DCMAKE_BUILD_TYPE=Release"
 
 # Every test: the Bear_PTP host package (links, clock fits, simulator) with

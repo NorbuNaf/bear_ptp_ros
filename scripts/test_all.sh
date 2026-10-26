@@ -5,6 +5,12 @@
 #      setup.cfg applies, with the workspace sourced. bear_ptp_bringup's
 #      include the end-to-end launch test against the simulator (~25 s).
 #
+# Runs in the pixi environment on the PC (`pixi run test`) and in the
+# Raspberry Pi's container (`docker compose run --rm bear_ptp test`), whose
+# python is 3.10 and has bear_ptp_host on PYTHONPATH. The end-to-end test's
+# timing limits were set on a desktop CPU; on a Pi 4 run it, but trust the
+# PC's result.
+#
 # pytest is run directly rather than through `colcon test`: on macOS colcon
 # captures each package's environment through /bin/sh, which System
 # Integrity Protection starts with DYLD_LIBRARY_PATH stripped, so the
@@ -32,7 +38,7 @@ run() {
     fi
 }
 
-run "Bear_PTP host package" python -m pytest ../Bear_PTP/host/tests -q
+run "Bear_PTP host package" python -m pytest ../Bear_PTP/host/tests -q -p no:cacheprovider
 for test_dir in src/*/test; do
     package=$(basename "$(dirname "$test_dir")")
     # -s for the end-to-end test only: it prints every lag estimate it saw.

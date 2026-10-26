@@ -4,9 +4,11 @@
         master_port:=/dev/serial/by-id/usb-Raspberry_Pi_Pico_<serial>-if00 \
         csv_path:=/tmp/two_host.csv
 
-The direct IMU runs on the other host, on the same ROS_DOMAIN_ID:
+The direct IMU runs on the other host (the Raspberry Pi 4, in its ROS 2
+Humble container, docker/compose.yaml), on the same ROS_DOMAIN_ID:
 
-    ros2 launch bear_ptp_bringup direct_imu.launch.py port:=/dev/cu.usbmodem<...>
+    ros2 launch bear_ptp_bringup direct_imu.launch.py \
+        port:=/dev/serial/by-id/usb-Raspberry_Pi_Pico_<serial>-if00
 
 This host publishes /bear_ptp/samples, stamped on its realtime clock; the
 other publishes /direct_imu/samples, stamped on ITS realtime clock. The

@@ -13,4 +13,9 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 
+# Per-host Fast DDS profiles (scripts/fastdds_profile.sh) and the Pi
+# container's settings: addresses and ports of one machine.
+config/fastdds_*.xml
+docker/.env
+
 .DS_Store

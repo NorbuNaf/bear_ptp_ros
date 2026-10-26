@@ -1,0 +1,65 @@
+# The Raspberry Pi 4 side of the two-host setup: the direct IMU node in a
+# ROS 2 Humble container. From this directory on the Pi:
+#
+#   cp .env.example .env                    # once; set the values in it
+#   docker compose build                    # the image (ROS + Python deps)
+#   docker compose run --rm bear_ptp build  # colcon build of the workspace
+#   docker compose up                       # direct_imu.launch.py
+#   docker compose exec bear_ptp bash       # a ROS shell next to it
+#
+# Expects Bear_PTP/ and bear_ptp_ros/ side by side (BEAR_PTP_DIR moves it),
+# and chrony on the Pi's own OS: the container uses the Pi's clock and does
+# not set it. See README.md, "Raspberry Pi 4 (Docker)".
+name: bear_ptp_ros
+services:
+  bear_ptp:
+    build: .
+    image: bear_ptp_ros:humble
+    # DDS discovery and data need the Pi's own interfaces and addresses; on
+    # Docker's bridge network the PC would never see this host's topics.
+    network_mode: host
+    # Fast DDS shared memory with any other ROS container on the Pi.
+    ipc: host
+    init: true
+    # Stop as Ctrl-C does, so the nodes close their ports.
+    stop_signal: SIGINT
+    stop_grace_period: 15s
+    volumes:
+      # Long form, so a missing checkout is an error rather than an empty
+      # root-owned directory that Docker makes in its place.
+      - type: bind
+        source: ..
+        target: /ws/bear_ptp_ros
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BEAR_PTP_DIR:-../../Bear_PTP}
+        target: /ws/Bear_PTP
+        bind:
+          create_host_path: false
+      # colcon output stays in volumes: the Python 3.10 build does not land
+      # in the checkout (Docker leaves only empty root-owned mountpoints).
+      - build:/ws/bear_ptp_ros/build
+      - install:/ws/bear_ptp_ros/install
+      - log:/ws/bear_ptp_ros/log
+      # The Pi's /dev, not copies of single nodes: a Pico that re-enumerates
+      # (reset, replug, reflash) comes back under a new /dev/ttyACM<n>, and
+      # /dev/serial/by-id/ (kept by the Pi's udev) follows it. Port
+      # auto-detection reads the vendor ID from /sys, which Docker mounts.
+      - /dev:/dev
+    device_cgroup_rules:
+      - "c 166:* rmw"   # USB CDC-ACM serial (/dev/ttyACM*)
+    environment:
+      ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
+      DDS_THIS_IP: ${DDS_THIS_IP:-}
+      DDS_PEER_IP: ${DDS_PEER_IP:-}
+      DIRECT_PORT: ${DIRECT_PORT:-}
+    # port:= only when DIRECT_PORT is set: ros2 launch refuses an empty
+    # `port:=`, and the launch file's own default ("") auto-detects. $$ hands
+    # the expansion to the container's bash rather than to compose.
+    command: ["bash", "-c", "exec ros2 launch bear_ptp_bringup direct_imu.launch.py $${DIRECT_PORT:+port:=$$DIRECT_PORT}"]
+
+volumes:
+  build:
+  install:
+  log:
