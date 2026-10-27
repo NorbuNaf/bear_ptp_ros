@@ -6,9 +6,11 @@ same shake felt by two bolted sensors should sit at the same x. The bottom
 panel draws the stitcher's lag estimates (/timeline/alignment) over the
 last lag_history_s; positive is "stamped late against the reference".
 
-The x axis is seconds before "now" on THIS host's realtime clock. With every
-publisher on this host that is the clock every stamp is on. With a
-publisher on another host, its stamps are on that host's clock, and the
+The x axis is wall-clock time, the time of day in this host's local zone,
+read straight off each sample's stamp: a shake at 23:41:05.123 sits at
+23:41:05.123, and the window follows "now" on THIS host's realtime clock.
+With every publisher on this host that is the clock every stamp is on. With
+a publisher on another host, its stamps are on that host's clock, and the
 offset between the two clocks shows directly: as a shift between the
 streams, as that stream's `age` in the legend (arrival here minus stamp,
 see rolling.py), and as the stitcher's lag for a bolted pair.
@@ -19,13 +21,14 @@ max_delay_s for ordering, which a plot does not need.
 
 Space (or the Pause button) freezes the window for a closer look; the
 scroll wheel zooms the time axis about the pointer, down to fractions of a
-millisecond (see Figure).
+millisecond, the ticks gaining decimals as it goes (see Figure).
 
 Needs a display (an X11 or Wayland session, or macOS). Like the other
 nodes it refuses use_sim_time: the stamps are on the system clock.
 """
 
 import bisect
+import datetime as dt
 import math
 import signal
 import sys
@@ -41,7 +44,7 @@ from rclpy.node import Node
 
 from bear_ptp_msgs.msg import AlignmentEstimate, SensorSample
 
-from .csvlog import stream_id, time_to_us, utc_text
+from .csvlog import stream_id, time_to_us
 from .overlay import COLORS
 from .rolling import RollingStreams
 from .stitcher import SimTimeRefused, coerce_number, qos
@@ -124,15 +127,28 @@ class LivePlot(Node):
             return self.data.snapshot(self.now_us())
 
 
-def tick_text(x_s, span_s):
-    """A time tick in seconds, written for the visible span: in ms below 2 s,
-    with just enough decimals that neighbouring ticks differ (a 2 ms span,
-    0.2 ms ticks, reads -2345.6)."""
-    if span_s < 2.0:
-        decimals = min(3, max(0, math.ceil(-math.log10(span_s * 1e3 / 10))))
-        return "%.*f" % (decimals, x_s * 1e3)
-    decimals = min(3, max(0, math.ceil(-math.log10(span_s / 10))))
-    return "%.*f" % (decimals, x_s)
+# Plot x coordinates are Unix seconds. A float64 near 1.8e9 resolves 0.24 µs,
+# so even a 0.2 ms span keeps every sample in its place.
+MAX_DECIMALS = 6
+
+
+def local_time(t_s, tz=None):
+    """The aware datetime of Unix second t_s (whole seconds) in tz, or in
+    this host's local zone when tz is None."""
+    return dt.datetime.fromtimestamp(t_s, tz=tz or dt.timezone.utc).astimezone(tz)
+
+
+def wall_text(t_s, span_s, tz=None):
+    """Unix time t_s as the time of day, written for the visible span: just
+    enough decimals of a second that neighbouring ticks differ (a 10 s span
+    reads 23:41:05, a 20 ms span 23:41:05.123, a 2 ms span 23:41:05.1234)."""
+    decimals = min(MAX_DECIMALS, max(0, math.ceil(-math.log10(span_s / 10))))
+    whole = math.floor(t_s)
+    fraction = round((t_s - whole) * 10 ** decimals)
+    if fraction >= 10 ** decimals:              # 05.9996 at 3 decimals is 06.000
+        whole, fraction = whole + 1, fraction - 10 ** decimals
+    text = local_time(whole, tz).strftime("%H:%M:%S")
+    return text + (".%0*d" % (decimals, fraction) if decimals else "")
 
 
 class Figure:
@@ -142,19 +158,22 @@ class Figure:
     does the scroll wheel over a panel, which zooms its time axis about the
     pointer, and choosing the toolbar's zoom or pan tool. While paused the
     data keeps arriving underneath; resuming jumps back to the live window.
-    The upper panel's ticks switch to milliseconds below a 2 s span, and its
-    |a| axis rescales to what is visible, so a few-ms stretch can be read to
-    a fraction of a millisecond.
+    Both time axes are wall-clock time (Unix seconds underneath, written as
+    the time of day in tz, this host's local zone by default); the ticks gain
+    decimals of a second as the span narrows, and the upper panel's |a| axis
+    rescales to what is visible, so a few-ms stretch can be read to a
+    fraction of a millisecond.
     """
 
     ZOOM_STEP = 1.5           # per scroll notch
 
-    def __init__(self, plt, window_s, lag_history_s):
-        from matplotlib.ticker import AutoMinorLocator, FuncFormatter
+    def __init__(self, plt, window_s, lag_history_s, tz=None):
+        from matplotlib.ticker import AutoMinorLocator, FuncFormatter, MaxNLocator
         from matplotlib.widgets import Button
 
         self.window_s = window_s
         self.lag_history_s = lag_history_s
+        self.tz = tz
         self.paused = False
         self.snap_now_us = None
         self.fig, (self.ax, self.lag_ax) = plt.subplots(
@@ -163,7 +182,6 @@ class Figure:
         self.lines = {}
         self.lag_lines = {}
         self.ax.set_ylabel("|a| (m/s²)")
-        self.lag_ax.set_xlabel("seconds before now (end of each estimate's window)")
         self.lag_ax.set_ylabel("lag (µs)")
         self.lag_ax.set_title("Stitcher lag against the reference (positive = stamped late)")
         self.lag_ax.axhline(0.0, color="#8c8c8c", linewidth=0.8)
@@ -173,9 +191,15 @@ class Figure:
             ax.xaxis.set_minor_locator(AutoMinorLocator())
             for side in ("top", "right"):
                 ax.spines[side].set_visible(False)
-        self.ax.xaxis.set_major_formatter(FuncFormatter(
-            lambda x, pos: tick_text(x, self._span(self.ax))))
-        self.ax.callbacks.connect("xlim_changed", lambda ax: self._label_time_axis())
+        for ax in (self.ax, self.lag_ax):
+            ax.xaxis.set_major_formatter(FuncFormatter(
+                lambda x, pos, ax=ax: wall_text(x, self._span(ax), self.tz)))
+            # The toolbar's pointer readout: the full stamp, to the µs.
+            ax.fmt_xdata = lambda x: wall_text(x, 1e-5, self.tz)
+            ax.callbacks.connect("xlim_changed", lambda ax: self._label_time_axis())
+        # Steps of 1, 2, 3 or 6: on minutes of lag history the ticks fall on
+        # whole minutes or half minutes, not every 50 s.
+        self.lag_ax.xaxis.set_major_locator(MaxNLocator(nbins=8, steps=[1, 2, 3, 6, 10]))
         self._label_time_axis()
         self._set_title()
 
@@ -191,13 +215,16 @@ class Figure:
         left, right = ax.get_xlim()
         return max(abs(right - left), 1e-9)
 
+    def _zone_and_date(self, ax):
+        """'CDT, 2026-10-26' for the day at the axis's left edge."""
+        when = local_time(math.floor(ax.get_xlim()[0]), self.tz)
+        return "%s, %s" % (when.tzname(), when.strftime("%Y-%m-%d"))
+
     def _label_time_axis(self):
-        unit = "ms" if self._span(self.ax) < 2.0 else "s"
-        if self.paused and self.snap_now_us is not None:
-            where = "before %s (this host's clock)" % utc_text(self.snap_now_us)
-        else:
-            where = "before now on this host's clock"
-        self.ax.set_xlabel("%s %s, by acquisition stamp" % (unit, where))
+        self.ax.set_xlabel("time of day (%s) on this host's clock, by acquisition stamp"
+                           % self._zone_and_date(self.ax))
+        self.lag_ax.set_xlabel("time of day (%s), end of each estimate's window"
+                               % self._zone_and_date(self.lag_ax))
 
     def _set_title(self):
         self.ax.set_title(
@@ -303,16 +330,19 @@ class Figure:
         if self.paused:
             return
         self.snap_now_us = snap["now_us"]
-        right = 0.0
+        # The snapshot's times are seconds relative to now_us; the axes are
+        # Unix seconds, so each point sits at its stamp's wall-clock time.
+        now_s = snap["now_us"] / 1e6
+        right = now_s
         for stream, (x, v, age_ms) in sorted(snap["streams"].items()):
             line = self._line(self.ax, self.lines, stream)
-            line.set_data(x, v)
+            line.set_data([now_s + t for t in x], v)
             line.set_label("%s  age %s" % (
                 stream, "-" if age_ms is None else "%+.1f ms" % age_ms))
             if x:
-                right = max(right, x[-1])
-        # A stream on a host whose clock is ahead lands right of 0.
-        self.ax.set_xlim(-self.window_s, right + 0.05 * self.window_s)
+                right = max(right, now_s + x[-1])
+        # A stream on a host whose clock is ahead lands right of now.
+        self.ax.set_xlim(now_s - self.window_s, right + 0.05 * self.window_s)
         self.ax.relim()
         self.ax.autoscale_view(scalex=False)
 
@@ -321,10 +351,11 @@ class Figure:
         # outside max_lag_ms, no shakes): that is worth seeing too.
         for other, (lag, corr, valid) in sorted(snap["latest_lag"].items()):
             line = self._line(self.lag_ax, self.lag_lines, other)
-            line.set_data(*snap["lags"].get(other, ([], [])))
+            x, lags = snap["lags"].get(other, ([], []))
+            line.set_data([now_s + t for t in x], lags)
             line.set_label("%s  %+.0f µs  r %.2f" % (other, lag, corr) if valid else
                            "%s  latest estimate invalid (r %.2f)" % (other, corr))
-        self.lag_ax.set_xlim(-self.lag_history_s, 0.0)
+        self.lag_ax.set_xlim(now_s - self.lag_history_s, now_s)
         if any(len(line.get_xdata()) for line in self.lag_lines.values()):
             self.lag_ax.relim()
             self.lag_ax.autoscale_view(scalex=False)

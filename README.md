@@ -600,13 +600,16 @@ only the direct IMU, in its ROS container:
        csv_path:=/tmp/two_host.csv
    ```
    The window draws |a| of every accelerometer stream over the last 10 s,
-   placed by acquisition stamp on the x axis "seconds before now on this
-   host's clock", and below it the stitcher's lag of each mesh stream
-   against the direct IMU. Space or the Pause button freezes both panels
-   (data keeps arriving underneath; resuming jumps back to live); the
-   scroll wheel zooms the time axis about the pointer, and the ticks turn
-   to milliseconds below a 2 s span, so an offset of a millisecond between
-   two streams' copies of one tap can be read off directly. Zooming with
+   placed by acquisition stamp on a wall-clock x axis (the time of day in
+   the PC's local zone, so a tap stamped 23:41:05.123 sits at
+   23:41:05.123), and below it, on the same clock, the stitcher's lag of
+   each mesh stream against the direct IMU. Space or the Pause button
+   freezes both panels (data keeps arriving underneath; resuming jumps back
+   to live); the scroll wheel zooms the time axis about the pointer, and
+   the ticks gain decimals of a second as the span narrows (23:41:05.1234
+   on a 2 ms span), so an offset of a millisecond between two streams'
+   copies of one tap can be read off directly. The toolbar's readout gives
+   the pointer's time to the µs. Zooming with
    the wheel or the toolbar pauses on its own. `plot:=false` leaves the
    window out. The port
    argument is `master_port`; the `port` that `--show-args` also lists

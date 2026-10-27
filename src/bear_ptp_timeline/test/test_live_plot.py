@@ -1,13 +1,17 @@
 """The live plot: its rolling buffers, its figure (drawn off screen), its node."""
 
+import datetime as dt
 import os
 import random
+import re
 
 import pytest
 
 from bear_ptp_timeline.rolling import AGE_SAMPLES, RollingStreams, magnitude, median
 
-NOW = 1_790_000_000_000_000
+NOW = 1_790_000_000_000_000                 # 2026-09-21 14:13:20 UTC
+NOW_S = NOW / 1e6
+UTC = dt.timezone.utc
 
 
 def test_samples_are_placed_by_stamp_and_trimmed_to_the_window():
@@ -99,11 +103,21 @@ def test_figure_draws_streams_and_lags_off_screen():
         data.add_sample("bear_ptp:3:1", stamp, "m/s^2", [0, 0, 9.8 + i % 3], stamp + 2_500)
         data.add_sample("direct_imu:0:1", stamp + 50_000, "m/s^2", [0, 0, 9.8], stamp)
     data.add_alignment("bear_ptp:3:1", NOW - 1_000_000, -75.0, 0.98, True)
-    figure = Figure(plt, 5.0, 300.0)
+    figure = Figure(plt, 5.0, 300.0, tz=UTC)
     try:
         figure.update(data.snapshot(NOW))
         figure.fig.canvas.draw()
         assert set(figure.lines) == {"bear_ptp:3:1", "direct_imu:0:1"}
+        # Every point sits at its stamp's wall-clock time (Unix seconds).
+        x = figure.lines["bear_ptp:3:1"].get_xdata()
+        assert x[0] == pytest.approx((NOW - 4_000_000) / 1e6, abs=1e-6)
+        assert x[-1] == pytest.approx((NOW - 4_000_000 + 40_000 * 99) / 1e6, abs=1e-6)
+        assert figure.lag_lines["bear_ptp:3:1"].get_xdata()[0] == \
+            pytest.approx(NOW_S - 1.0, abs=1e-6)
+        assert figure.lag_ax.get_xlim() == pytest.approx((NOW_S - 300.0, NOW_S))
+        ticks = [t.get_text() for t in figure.ax.get_xticklabels() if t.get_text()]
+        assert ticks and all(t.startswith("14:13:") for t in ticks)
+        assert "UTC, 2026-09-21" in figure.ax.get_xlabel()
         # Same colour for a stream in both panels.
         assert figure.lag_lines["bear_ptp:3:1"].get_color() == \
             figure.lines["bear_ptp:3:1"].get_color()
@@ -111,7 +125,7 @@ def test_figure_draws_streams_and_lags_off_screen():
         assert "bear_ptp:3:1  age +2.5 ms" in labels
         assert "direct_imu:0:1  age -50.0 ms" in labels
         # The stream stamped 50 ms "ahead" widens the axis right of now.
-        assert figure.ax.get_xlim()[1] > 0.0
+        assert figure.ax.get_xlim()[1] > NOW_S
         lag_labels = [t.get_text() for t in figure.lag_ax.get_legend().get_texts()]
         assert lag_labels == ["bear_ptp:3:1  -75 µs  r 0.98"]
     finally:
@@ -138,14 +152,17 @@ def test_a_stream_with_only_invalid_lags_is_in_the_legend():
         plt.close(figure.fig)
 
 
-def test_tick_text_switches_to_ms_and_resolves_the_span():
-    from bear_ptp_timeline.live_plot import tick_text
-    assert tick_text(-7.0, 10.0) == "-7"
-    assert tick_text(-2.5, 3.0) == "-2.5"
-    assert tick_text(-2.3456, 1.0) == "-2346"           # ms from a 1 s span down
-    assert tick_text(-2.3456, 0.02) == "-2346"          # 20 ms span: 2 ms ticks
-    assert tick_text(-2.34567, 0.002) == "-2345.7"      # 2 ms span: 0.2 ms ticks
-    assert tick_text(-2.345678, 0.0002) == "-2345.68"
+def test_wall_text_is_the_time_of_day_resolved_to_the_span():
+    from bear_ptp_timeline.live_plot import wall_text
+    assert wall_text(NOW_S - 7.0, 10.0, UTC) == "14:13:13"
+    assert wall_text(NOW_S - 2.5, 3.0, UTC) == "14:13:17.5"
+    assert wall_text(NOW_S - 2.3456, 0.02, UTC) == "14:13:17.654"      # 2 ms ticks
+    assert wall_text(NOW_S - 2.34567, 0.002, UTC) == "14:13:17.6543"   # 0.2 ms ticks
+    assert wall_text(NOW_S - 2.345678, 0.0002, UTC) == "14:13:17.65432"
+    # Rounding up to the next whole second carries into the seconds.
+    assert wall_text(NOW_S + 5.9996, 0.02, UTC) == "14:13:26.000"
+    # A zone: the same instant in UTC-5.
+    assert wall_text(NOW_S, 10.0, dt.timezone(dt.timedelta(hours=-5))) == "09:13:20"
 
 
 def make_figure(window_s=10.0):
@@ -153,7 +170,7 @@ def make_figure(window_s=10.0):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from bear_ptp_timeline.live_plot import Figure
-    return plt, Figure(plt, window_s, 300.0)
+    return plt, Figure(plt, window_s, 300.0, tz=UTC)
 
 
 def shaken(data, offset_us=0):
@@ -172,16 +189,22 @@ def test_paused_figure_ignores_new_data_until_resumed():
         shaken(data)
         figure.update(data.snapshot(NOW))
         before = list(figure.lines["bear_ptp:3:1"].get_xdata())
+        before_xlim = figure.ax.get_xlim()
         figure.toggle_pause()
         assert figure.paused and figure.button.label.get_text() == "Resume"
         assert "PAUSED" in figure.ax.get_title()
-        assert "2026-" in figure.ax.get_xlabel()          # paused: names the instant of 0
-        figure.update(data.snapshot(NOW + 1_000_000))     # a second later: ignored
+        assert "2026-09-21" in figure.ax.get_xlabel()     # the date of the view
+        # A second later, with a new sample: ignored while paused.
+        data.add_sample("bear_ptp:3:1", NOW + 500_000, "m/s^2", [0, 0, 9.8], NOW + 502_500)
+        figure.update(data.snapshot(NOW + 1_000_000))
         assert list(figure.lines["bear_ptp:3:1"].get_xdata()) == before
+        assert figure.ax.get_xlim() == before_xlim
         figure.toggle_pause()
         figure.update(data.snapshot(NOW + 1_000_000))
         assert not figure.paused
-        assert list(figure.lines["bear_ptp:3:1"].get_xdata()) != before
+        # Live again: the new sample at its own time, the window a second on.
+        assert figure.lines["bear_ptp:3:1"].get_xdata()[-1] == pytest.approx(NOW_S + 0.5)
+        assert figure.ax.get_xlim()[0] == pytest.approx(before_xlim[0] + 1.0)
     finally:
         plt.close(figure.fig)
 
@@ -194,20 +217,23 @@ def test_scrolling_pauses_and_zooms_to_a_millisecond_scale():
         shaken(data, offset_us=1_000)
         figure.update(data.snapshot(NOW))
         figure.fig.canvas.draw()
-        up = types.SimpleNamespace(inaxes=figure.ax, xdata=-1.0, button="up")
+        centre = NOW_S - 1.0
+        up = types.SimpleNamespace(inaxes=figure.ax, xdata=centre, button="up")
         for _ in range(20):                               # 1.5**20: 10 s down to ~3 ms
             figure._on_scroll(up)
         assert figure.paused
         left, right = figure.ax.get_xlim()
-        assert left < -1.0 < right and (right - left) < 0.005
-        assert figure.ax.get_xlabel().startswith("ms ")
+        assert left < centre < right and (right - left) < 0.005
         # The |a| axis was fitted to the few samples in view, not the whole run.
         low, high = figure.ax.get_ylim()
         assert high - low < 7.5
         figure.fig.canvas.draw()                          # ticks render at this scale
         labels = [t.get_text() for t in figure.ax.get_xticklabels() if t.get_text()]
-        assert labels and all("." in t for t in labels)   # sub-ms resolution
-        down = types.SimpleNamespace(inaxes=figure.ax, xdata=-1.0, button="down")
+        # Sub-ms resolution: HH:MM:SS and four decimals of a second, either
+        # side of 14:13:19, the instant zoomed on.
+        assert labels and all(re.fullmatch(r"14:13:1[89]\.\d{4}", t) for t in labels)
+        assert len(set(labels)) == len(labels)            # neighbouring ticks differ
+        down = types.SimpleNamespace(inaxes=figure.ax, xdata=centre, button="down")
         figure._on_scroll(down)
         assert figure.ax.get_xlim()[1] - figure.ax.get_xlim()[0] > right - left
     finally:

@@ -16,6 +16,15 @@
 # docker/.env; on the PC, write it to config/ (git ignores the result):
 #     mkdir -p config
 #     scripts/fastdds_profile.sh <PC IP> <Pi IP> > config/fastdds_pc.xml
+#
+# Reliable topics repair a lost packet only when the writer's next heartbeat
+# makes the reader ask for it again, and the reader holds every later sample
+# back until then to keep them in order. Fast DDS's default heartbeat is 3 s,
+# so on Wi-Fi a single lost packet held the Pi's stream for up to 3 s and
+# then released it all at once (measured 2026-10-26, Pi on Wi-Fi: bursts of
+# 250-740 samples every 3 s, half the samples over 1 s late). A 50 ms
+# heartbeat repairs the loss within about one heartbeat. The writer's
+# setting is what counts, so both hosts need this profile.
 set -eu
 if [ $# -ne 2 ]; then
     echo "usage: $0 <this host's IP> <other host's IP>" >&2
@@ -55,5 +64,18 @@ cat <<EOF
       </builtin>
     </rtps>
   </participant>
+  <!-- Repair lost packets within ~50 ms instead of the default 3 s
+       heartbeat (see the comment at the top of fastdds_profile.sh). -->
+  <data_writer profile_name="lan_writer" is_default_profile="true">
+    <times>
+      <heartbeatPeriod><sec>0</sec><nanosec>50000000</nanosec></heartbeatPeriod>
+      <nackResponseDelay><sec>0</sec><nanosec>0</nanosec></nackResponseDelay>
+    </times>
+  </data_writer>
+  <data_reader profile_name="lan_reader" is_default_profile="true">
+    <times>
+      <heartbeatResponseDelay><sec>0</sec><nanosec>0</nanosec></heartbeatResponseDelay>
+    </times>
+  </data_reader>
 </profiles>
 EOF
