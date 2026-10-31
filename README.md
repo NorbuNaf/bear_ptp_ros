@@ -99,7 +99,7 @@ design (see `max_delay_s`).
 | `/direct_imu/imu` | `sensor_msgs/Imu` | `direct_imu` | the same samples, only the field the report gives; absent fields have covariance[0] = −1 (REP-145). Accelerometer (0x01, 0x80) → `linear_acceleration`, gyro (0x02, 0x81, rad/s) → `angular_velocity`, rotation vectors (0x05, 0x08) → `orientation`; the BNO085's gravity-free linear acceleration (0x04) and gravity (0x06) are not accelerometer readings and go out on `samples` only |
 | `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | both bridges, 1 Hz | master state, session, seeds, seed RTT, step; per child rate, lost, sequence gaps, latency floor, backwards stamps; direct clock fit points, span, ready, RTT floor, residual, drift, re-anchors; the publish queue |
 | `/timeline` | `bear_ptp_msgs/SensorSample` | `stitcher` | every input sample, republished in stamp order |
-| `/timeline/alignment` | `bear_ptp_msgs/AlignmentEstimate` | `stitcher` | measured lag of each compared stream against the reference, every `period_s` |
+| `/timeline/alignment` | `bear_ptp_msgs/AlignmentEstimate` | `stitcher` | measured lag of each compared stream against the reference: in `events` mode one estimate per bump (`other` = `<stream> (bump)`) and the median of the last `event_median_n` valid ones (`other` = the stream), once per new bump; in `window` mode one per `period_s` |
 
 A stream is named `<source>:<node>:<report>`: `direct_imu:0:1` is the direct
 BNO085's accelerometer (SH-2 report 0x01), `bear_ptp:3:1` node 3's BNO085,
@@ -140,7 +140,12 @@ yaml uses them too except where the last column says otherwise.
 | | `source_timeout_s` | 2.0 | a stream silent this long stops holding the others back; also above the halt |
 | | `max_future_s`, `max_past_s` | 5.0, 5.0 | a stamp more than `max_future_s` after its own arrival is dropped and counted (`future`); one more than `max_past_s` before it is released at once, flagged late, without holding the others back (`stale`); 0 turns a check off |
 | | `reference`, `compare` | `direct_imu:0:1`, `[bear_ptp:3:1, bear_ptp:2:128]` | what the lags are measured against, and of what; accelerometer streams only |
-| | `window_s`, `period_s`, `max_lag_ms` | 10.0, 2.0, 50 | signal per estimate, time between estimates, lags searched; `test_setup.yaml` sets `window_s` 8.0 |
+| | `mode` | `events` | `events`: a lag per bump of the reference over `event_window_s` centred on it, and their running median; `window`: a lag over the last `window_s` every `period_s`, where the largest shake in the window decides it and every window holding it repeats it (on hardware, 2026-10-30: gentle bumps ±0.8 ms, one hard knock ±4 ms) |
+| | `event_threshold`, `event_window_s`, `event_min_gap_s` | 0.5, 1.0, 0.3 | `events` mode: a bump is \|a\| this far (m/s²) from its 1 s running median; seconds of signal per bump; a bump suppresses smaller ones this close |
+| | `event_median_n`, `event_median_min`, `event_max_age_s` | 10, 5, 300.0 | `events` mode: bumps in the published median, how many valid ones before it is valid, and how old one may be. The median is published every `period_s`; it turns invalid when too few recent bumps are valid, or when `event_median_min` bumps in a row match at the edge of the lag range (the lag has left it, e.g. a clock step) |
+| | `window_s`, `period_s`, `max_lag_ms` | 10.0, 2.0, 50 | `window` mode's signal per estimate; time between looks (both modes); lags searched. `test_setup.yaml` sets `window_s` 8.0 and `max_lag_ms` 30 |
+| | `min_correlation`, `min_peak_margin` | 0.8, 0.1 | an estimate is invalid below this peak correlation, or when another lag outside the peak scores within `min_peak_margin` of it (two candidate alignments; 0 = off) |
+| | `edge_guard_s`, `max_edge_ratio` | 0.5, 2.0 | invalid when the reference's shake energy within `edge_guard_s` of either end of the window is more than `max_edge_ratio` times its average density: an event cut by the window edge gets matched against the wrong part of the other stream (a "valid" −127 ms at r 0.66 on the bench). A bump's 1 s window uses at most 0.125 s; 0 = off |
 | | `csv_path` | `""` | write every released sample to this CSV (`overlay` plots it) |
 | | `inputs_reliable`, `imu_inputs_reliable` | true, false | subscription reliability for `inputs` and `imu_inputs`. A reliable subscriber does not hear a best-effort publisher, and most IMU drivers publish best effort (SensorDataQoS); a best-effort subscriber hears both |
 | `live_plot` | `inputs`, `inputs_reliable` | both sample topics, true | SensorSample topics drawn (m/s² streams), by stamp |
@@ -539,9 +544,10 @@ real boards.
    Start only once the host's clock has settled, and keep it still.
 4. Shake the plate by hand for a minute: sharp taps and twists, not a slow
    rock. Watch `ros2 topic echo /timeline/alignment` for
-   `other: bear_ptp:3:1`; `lag_us` is how late node 3's stamps are against
-   the direct IMU's, which the host maps onto its own clock, with
-   correlation near 1.
+   `other: bear_ptp:3:1`, the median of the last ten bumps (each bump on
+   its own comes as `bear_ptp:3:1 (bump)`); `lag_us` is how late node 3's
+   stamps are against the direct IMU's, which the host maps onto its own
+   clock, with correlation near 1.
 5. Compare BNO085 to BNO085. The MPU6050 (node 2) is stamped at its
    data-ready edge, after its digital low-pass filter has delayed the
    signal by about 5 ms that nothing corrects, so `bear_ptp:2:128` reads
@@ -616,7 +622,8 @@ only the direct IMU, in its ROS container:
    belongs to the included `mesh.launch.py` and is overwritten by it.
 4. Afterwards, with the same lag search as the stitcher (overlay's own
    default is ±50 ms):
-   `ros2 run bear_ptp_timeline overlay /tmp/two_host.csv --align --max-lag-ms 200`.
+   `ros2 run bear_ptp_timeline overlay /tmp/two_host.csv --align --max-lag-ms 30`
+   (or the `max_lag_ms` given to the launch).
 
 **Nothing in ROS synchronises the two clocks.** ROS carries each stamp as
 its publisher wrote it, so the direct IMU's stamps are on the direct host's
@@ -628,11 +635,13 @@ as it happens: a few ms for a stream from this host; for the other host's
 stream, its latency plus the network minus how far the other host's clock
 is ahead of this one, so it reads smaller than this host's own streams by
 that lead, and negative once the lead exceeds the transit time.
-`mesh_station.launch.py` searches lags of ±200 ms (launch argument
-`max_lag_ms`, which overrides the yaml's value) instead of the one-host
-±50 ms, since two hosts on independent NTP clients can be tens of ms apart;
-a lag outside the search is reported invalid, not found, and the live
-plot's legend says so. To bring the clocks together, set up chrony as in
+`mesh_station.launch.py` searches lags of ±30 ms (launch argument
+`max_lag_ms`, which overrides the yaml's value): with chrony the hosts
+agree to well under a millisecond, and a wider search only admits far
+peaks that a cut or repeated event can produce. Two hosts on independent
+NTP clients can be tens of ms apart: pass `max_lag_ms:=200` until chrony is
+set up, since a lag outside the search is reported invalid, not found, and
+the live plot's legend says so. To bring the clocks together, set up chrony as in
 [One clock across the PC and the Raspberry Pi](#one-clock-across-the-pc-and-the-raspberry-pi),
 on the Pi's own OS. Over Wi-Fi, chrony between the hosts is expected to
 hold a few hundred µs idle and about a millisecond under load, not the
@@ -768,6 +777,9 @@ at 25 ppm). Judge lags only after the first minute.
   (`port:=""`) lets go of a port at its first identifying line and retries
   busy ports, so the two bridges can both auto-detect; naming the ports is
   still faster.
-- **Lag estimates need motion.** A still bench gives correlation near 0 and
-  `valid: false`; slow rocking gives broad peaks and noisy lags. Short,
-  sharp taps work best.
+- **Lag estimates need motion.** In `events` mode a still bench gives no
+  bumps, and the median under the stream's own id turns `valid: false`
+  once fewer than `event_median_min` valid bumps are under
+  `event_max_age_s` old; in `window` mode a still bench gives correlation
+  near 0 and `valid: false`. Slow rocking gives broad peaks and noisy lags.
+  Short, sharp taps work best.

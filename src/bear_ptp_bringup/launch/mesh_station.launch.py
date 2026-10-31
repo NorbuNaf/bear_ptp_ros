@@ -18,9 +18,13 @@ whole chain's error and, above all, how far apart the two hosts' clocks
 are: nothing in ROS synchronises them. The live plot draws every stream by
 its stamp, so that offset is visible as it happens.
 
-max_lag_ms (default 200) widens the stitcher's lag search over the one-host
-default of 50 ms: two hosts on separate NTP clients can be tens of ms
-apart, and a lag outside the search is reported invalid rather than found.
+max_lag_ms (default 30) is the stitcher's lag search. With chrony keeping
+the two hosts within a millisecond (README, "One clock across the PC and
+the Raspberry Pi") every real lag is a few ms; a wider search only lets
+in far peaks that a bump cut by the window edge can produce (-127 ms at r
+0.66 on the bench under the earlier 200 ms default). Two hosts on separate
+NTP clients can be tens of ms apart: widen it (200) until chrony is set
+up, since a lag outside the search is reported invalid rather than found.
 It overrides the stitcher's max_lag_ms in the config file, and its
 reference (default direct_imu:0:1, the direct BNO085's accelerometer;
 direct_imu:0:128 for a direct MPU6050, whose ~5 ms filter delay then
@@ -50,7 +54,7 @@ def generate_launch_description():
                               description="Bear_PTP master serial port; empty = find node 0"),
         DeclareLaunchArgument("csv_path", default_value="",
                               description="write the timeline to this CSV; empty = no CSV"),
-        DeclareLaunchArgument("max_lag_ms", default_value="200",
+        DeclareLaunchArgument("max_lag_ms", default_value="30",
                               description="stitcher lag search, ± ms"),
         DeclareLaunchArgument("reference", default_value="direct_imu:0:1",
                               description="stream the mesh is measured against; "

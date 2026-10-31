@@ -27,6 +27,13 @@ Needs a display (an X11 or Wayland session, or macOS). Like the other
 nodes it refuses use_sim_time: the stamps are on the system clock.
 """
 
+import os
+
+# Before numpy is first imported: one OpenBLAS thread, as in stitcher.py
+# (its per-core workers otherwise spin between the small redraws).
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 import bisect
 import datetime as dt
 import math

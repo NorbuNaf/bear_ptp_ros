@@ -4,7 +4,7 @@
 # files always pass `port` and `csv_path` from their arguments (default ""),
 # so those two values here only matter when this file is handed to
 # `ros2 run ... --ros-args --params-file`. mesh_station.launch.py also
-# passes the stitcher's `max_lag_ms` (default 200), overriding it here.
+# passes the stitcher's `max_lag_ms` (default 30), overriding it here.
 #
 # Numbers may be written with or without a decimal point (60 or 60.0): every
 # node converts them itself. Every stamp in this graph is acquisition time on
@@ -139,14 +139,53 @@ stitcher:
     # accelerometer (report 0x01) and node 2's MPU6050 (report 0x80 = 128).
     # Only m/s^2 streams are compared. Positive lag = stamped late.
     compare: ["bear_ptp:3:1", "bear_ptp:2:128"]
-    # Seconds of signal per estimate. 8 s holds enough distinct shakes for a
-    # single clear correlation peak and still follows a clock that moves.
+    # events: every bump of the reference is measured on its own, over
+    # event_window_s centred on it, and published as "<stream> (bump)"; the
+    # median of the last event_median_n valid bumps is published under the
+    # stream's own id, once per new bump. window: one estimate over the last
+    # window_s every period_s, in which the largest shake decides the lag and
+    # every window holding it repeats it (on hardware a hard knock moved an
+    # 8 s window by up to ±4 ms where gentle bumps agreed to ±0.8 ms).
+    mode: events
+    # events mode: a bump is |a| at least event_threshold m/s^2 from its
+    # running median, and suppresses smaller ones within event_min_gap_s.
+    event_threshold: 0.5
+    event_window_s: 1.0
+    event_min_gap_s: 0.3
+    # The median is of the last event_median_n valid bumps no older than
+    # event_max_age_s, valid with event_median_min of them; it is published
+    # every period_s, and turns invalid once too few are recent, or when that
+    # many bumps in a row match at the edge of the lag range (a clock step).
+    # Five, so a majority: on the bench three hard hits in a row after a
+    # pause read -4.5 ms (rotation, not timing) and, with three enough and a
+    # 60 s age, became the whole median; replayed with 5 and 300 s the
+    # median kept within 1.2 ms of the gentle-bump value all session.
+    event_median_n: 10
+    event_median_min: 5
+    event_max_age_s: 300.0
+    # window mode: seconds of signal per estimate. 8 s holds enough distinct
+    # shakes for a single clear correlation peak and still follows a clock
+    # that moves.
     window_s: 8.0
-    # Seconds between estimates.
+    # Seconds between looks: estimates in window mode, new bumps in events mode.
     period_s: 2.0
     # Lags searched, ± milliseconds. A peak at the edge is reported invalid.
-    # mesh_station.launch.py overrides it (argument max_lag_ms, default 200).
-    max_lag_ms: 50.0
+    # With chrony the hosts agree to well under a millisecond and the sensors'
+    # own delays differ by a few ms, so 30 ms holds every real lag and leaves
+    # out the far peaks a cut or repeated event can produce.
+    # mesh_station.launch.py overrides it (argument max_lag_ms, default 30).
+    max_lag_ms: 30.0
+    # What an estimate must pass to be valid: peak correlation; no other lag
+    # outside the peak within min_peak_margin of it (0 = off); and no more
+    # than max_edge_ratio times the reference's average shake energy density
+    # within edge_guard_s of either end of the window (0 = off), since an
+    # event cut by the window edge gets matched against the wrong part of the
+    # other stream. A bump's window uses at most a quarter of each half as
+    # the guard.
+    min_correlation: 0.8
+    min_peak_margin: 0.1
+    edge_guard_s: 0.5
+    max_edge_ratio: 2.0
     # Resampling grid in µs; the peak is refined between grid points, so
     # 500 µs still resolves lags of a few µs.
     grid_us: 500

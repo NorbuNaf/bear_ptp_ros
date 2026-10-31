@@ -4,6 +4,7 @@ Needs the workspace sourced (rclpy and bear_ptp_msgs importable); skipped
 otherwise so the pure-python tests still run anywhere.
 """
 
+import math
 import os
 import random
 import time
@@ -112,6 +113,11 @@ def test_default_parameters(context):
         assert stitcher.qos.reliability.name == "RELIABLE"
         assert stitcher.inputs_qos.reliability.name == "RELIABLE"
         assert stitcher.imu_inputs_qos.reliability.name == "BEST_EFFORT"
+        # Lags are measured per bump, and must pass the stricter checks.
+        assert stitcher.mode == "events"
+        assert stitcher.checks == {"min_correlation": 0.8, "min_peak_margin": 0.1,
+                                   "edge_guard_us": 500_000, "max_edge_ratio": 2.0}
+        assert set(stitcher.aligners) == {"bear_ptp:3:1", "bear_ptp:2:128"}
         # No data yet: alignment publishes invalid estimates without failing.
         stitcher.align()
         stitcher.log_stats()
@@ -241,5 +247,107 @@ def test_a_future_stamp_is_dropped_and_counted(context):
         row = stitcher.merger.stream_stats()["bear_ptp:3:1"]
         assert row["future"] == 1 and row["latest_stamp_us"] == now - 5_000
         stitcher.log_stats()
+    finally:
+        stitcher.destroy_node()
+
+
+def test_unknown_mode_is_a_clean_value_error(context):
+    with pytest.raises(ValueError, match="mode"):
+        Stitcher(context=context, parameter_overrides=[Parameter("mode", value="sliding")])
+
+
+class Capture:
+    """Stands in for a publisher: keeps what was published."""
+
+    def __init__(self):
+        self.msgs = []
+
+    def publish(self, msg):
+        self.msgs.append(msg)
+
+
+def knocked(stitcher, stream, rate_hz, start_us, seconds, centres_s, lag_us=0, after_s=0.0):
+    """Feed a stream's alignment buffer with |a| of knocks at centres_s,
+    from after_s to `seconds` after start_us."""
+    period = 1e6 / rate_hz
+    for i in range(int(after_s * rate_hz), int(seconds * rate_hz)):
+        t = start_us + int(i * period)
+        s = (t - lag_us - start_us) / 1e6
+        a = 9.8
+        for c in centres_s:
+            x = max(s - c, 0.0) / 0.03
+            a += 5.0 * x * math.exp(1.0 - x)
+        stitcher._buffer(stream, t, [0.0, 0.0, a])
+
+
+def test_events_mode_publishes_each_bump_once_and_the_median(context):
+    stitcher = Stitcher(context=context, parameter_overrides=[
+        Parameter("compare", value=["bear_ptp:2:128"])])
+    try:
+        stitcher.alignment_pub = capture = Capture()
+        start = stitcher.now_us() - 20_000_000
+        centres = [1.0 + 1.1 * k for k in range(14)]
+        # 2 s at a time with a look after each, as the period_s timer does:
+        # the buffers keep only a few bumps' worth.
+        for end_s in range(2, 18, 2):
+            knocked(stitcher, "direct_imu:0:1", 127.0, start, end_s, centres, after_s=end_s - 2)
+            knocked(stitcher, "bear_ptp:2:128", 100.0, start, end_s, centres, lag_us=1300,
+                    after_s=end_s - 2)
+            stitcher.align()
+        bumps = [m for m in capture.msgs if m.other == "bear_ptp:2:128 (bump)"]
+        heads = [m for m in capture.msgs if m.other == "bear_ptp:2:128"]
+        assert len(bumps) >= 8 and all(m.valid for m in bumps)
+        assert all(abs(m.window_s - 1.0) < 1e-9 for m in bumps)
+        assert all(abs(m.lag_us - 1300) < 600 for m in bumps), [m.lag_us for m in bumps]
+        # A headline every look, valid from the fifth bump.
+        assert len(heads) == 8 and not heads[0].valid and heads[-1].valid
+        assert abs(heads[-1].lag_us - 1300) < 300
+        # Its window spans every bump in it.
+        assert heads[-1].window_s > 9.0
+        # Nothing new: the same headline again, and no bump.
+        capture.msgs.clear()
+        stitcher.align()
+        assert [m.other for m in capture.msgs] == ["bear_ptp:2:128"]
+        assert capture.msgs[0].valid and capture.msgs[0].lag_us == heads[-1].lag_us
+    finally:
+        stitcher.destroy_node()
+
+
+def test_window_mode_still_publishes_one_estimate_per_look(context):
+    stitcher = Stitcher(context=context, parameter_overrides=[
+        Parameter("compare", value=["bear_ptp:2:128"]), Parameter("mode", value="window"),
+        Parameter("window_s", value=8.0)])
+    try:
+        stitcher.alignment_pub = capture = Capture()
+        start = stitcher.now_us() - 12_000_000
+        centres = [0.7 + 0.9 * k for k in range(12)]
+        knocked(stitcher, "direct_imu:0:1", 127.0, start, 11.0, centres)
+        knocked(stitcher, "bear_ptp:2:128", 100.0, start, 11.0, centres, lag_us=1300)
+        stitcher.align()
+        stitcher.align()
+        assert [m.other for m in capture.msgs] == ["bear_ptp:2:128"] * 2
+        assert all(m.valid and abs(m.lag_us - 1300) < 300 for m in capture.msgs)
+    finally:
+        stitcher.destroy_node()
+
+
+def test_events_mode_measures_a_stream_released_seconds_late(context):
+    # The merger releases a stream that is more than max_delay_s late on its
+    # own, up to max_past_s behind the others: its buffer trails by that much.
+    stitcher = Stitcher(context=context, parameter_overrides=[
+        Parameter("compare", value=["bear_ptp:2:128"])])
+    try:
+        stitcher.alignment_pub = capture = Capture()
+        start = stitcher.now_us() - 40_000_000
+        centres = [1.0 + 1.1 * k for k in range(30)]
+        trail = 3
+        for end_s in range(2, 36, 2):
+            knocked(stitcher, "direct_imu:0:1", 127.0, start, end_s, centres, after_s=end_s - 2)
+            if end_s > trail:
+                knocked(stitcher, "bear_ptp:2:128", 100.0, start, end_s - trail, centres,
+                        lag_us=1300, after_s=max(0, end_s - 2 - trail))
+            stitcher.align()
+        bumps = [m for m in capture.msgs if m.other.endswith("(bump)") and m.valid]
+        assert len(bumps) >= 25, len(bumps)
     finally:
         stitcher.destroy_node()
