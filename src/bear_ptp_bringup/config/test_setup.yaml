@@ -4,7 +4,7 @@
 # files always pass `port` and `csv_path` from their arguments (default ""),
 # so those two values here only matter when this file is handed to
 # `ros2 run ... --ros-args --params-file`. mesh_station.launch.py also
-# passes the stitcher's `max_lag_ms` (default 30), overriding it here.
+# passes the stitcher's `max_lag_ms` (default 10), overriding it here.
 #
 # Numbers may be written with or without a decimal point (60 or 60.0): every
 # node converts them itself. Every stamp in this graph is acquisition time on
@@ -58,6 +58,15 @@ direct_imu:
     # Launch argument `port` (direct_imu.launch.py) or `direct_port`
     # (test_setup).
     port: ""
+    # A Bear_PTP mesh child on this host's USB to stamp on the mesh's clock
+    # through: the master keeps the child on its clock over the radio, the
+    # child answers PINGs with its wall time, and the direct IMU's stamps go
+    # board -> this host's free-running clock -> the mesh (clock 4,
+    # CLOCK_MESH_FIT). Its port, "auto" (the first port printing a child's
+    # status), or "" for none: stamps on this host's realtime clock (clock
+    # 3). Launch argument `mesh_clock_port` (direct_imu.launch.py). The
+    # child is pinged on ping_period_s / burst too.
+    mesh_clock_port: ""
     # Seconds between PING bursts. Each burst's fastest round trip gives one
     # point of the local -> host clock fit; once a second keeps the fit
     # within tens of µs once ~10 points are in.
@@ -150,7 +159,13 @@ stitcher:
     # events mode: a bump is |a| at least event_threshold m/s^2 from its
     # running median, and suppresses smaller ones within event_min_gap_s.
     event_threshold: 0.5
-    event_window_s: 1.0
+    # 0.1 s: the impact itself. On foam-taped boards each rings at its own
+    # frequency after a bump, so a 1 s window mostly compares the ringing:
+    # on 2026-11-01 (BNO085 at 500 Hz, MPU6050 at 250 Hz, one host) 1 s left
+    # 1 of 10 bumps at r >= 0.8; 0.1 s made all 10 valid (r 0.85-0.93),
+    # agreeing to +/-0.2 ms. Needs at least 20 samples of each stream in
+    # it: 200 Hz and up.
+    event_window_s: 0.1
     event_min_gap_s: 0.3
     # The median is of the last event_median_n valid bumps no older than
     # event_max_age_s, valid with event_median_min of them; it is published
@@ -173,8 +188,10 @@ stitcher:
     # With chrony the hosts agree to well under a millisecond and the sensors'
     # own delays differ by a few ms, so 30 ms holds every real lag and leaves
     # out the far peaks a cut or repeated event can produce.
-    # mesh_station.launch.py overrides it (argument max_lag_ms, default 30).
-    max_lag_ms: 30.0
+    # mesh_station.launch.py overrides it (argument max_lag_ms, default 10).
+    # Both sensors' clocks then agree within a few ms, and +/-10 ms also
+    # keeps out matches one ringing cycle (~20 ms) off.
+    max_lag_ms: 10.0
     # What an estimate must pass to be valid: peak correlation; no other lag
     # outside the peak within min_peak_margin of it (0 = off); and no more
     # than max_edge_ratio times the reference's average shake energy density

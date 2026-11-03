@@ -108,7 +108,10 @@ BNO085's accelerometer (SH-2 report 0x01), `bear_ptp:3:1` node 3's BNO085,
 against the reference: the same shake carries a larger stamp in it.
 
 `SensorSample.clock` says how a stamp was made: 1 mesh child synced, 2 mesh
-child converged, 3 host fit of a direct device, 0 unknown. `values` are SI
+child converged, 3 host fit of a direct device onto the host's realtime
+clock, 4 the same carried on onto the mesh's clock through a mesh child
+([the radio as the clock](#the-radio-as-the-clock-a-mesh-child-on-the-pi)),
+0 unknown. `values` are SI
 (g → m/s², deg/s → rad/s, µT → T); `raw`, `raw_scale` and `raw_unit` are the
 words and scale exactly as the board sent them.
 
@@ -133,7 +136,8 @@ yaml uses them too except where the last column says otherwise.
 | | `step_reseed_us` | 500 | re-seed early when the host's realtime clock jumps this far against the recent trend of realtime − free-running (a step, or a slew fast enough to look like one), then every 5 s until the master's status shows it took the new time; 0 = off |
 | | `frame_ids` | — | `"node:report=frame"` or `"node=frame"` overrides of `frame_prefix/node<N>` |
 | `direct_imu` | `port` | `""` | direct IMU's serial port; empty probes for a board printing direct-IMU lines |
-| | `ping_period_s`, `burst` | 1.0, 8 | one clock-fit point per burst, from its fastest round trip |
+| | `mesh_clock_port` | `""` | a Bear_PTP child on this host's USB to stamp on the mesh's clock through (`clock` 4); `auto` probes for a port printing a child's status; empty = this host's realtime clock (`clock` 3). See [the radio as the clock](#the-radio-as-the-clock-a-mesh-child-on-the-pi) |
+| | `ping_period_s`, `burst` | 1.0, 8 | one clock-fit point per burst, from its fastest round trip (the mesh child's too) |
 | | `clock_min_points`, `clock_min_span_s`, `clock_max_rms_us` | 0, 0.0, 0.0 | when the clock fit is ready and samples start to be published; 0 = bear_ptp_host's default: 5 bursts spanning 3.5 s with a residual RMS of at most 100 µs; `clock_max_rms_us` −1 = no bound |
 | `stitcher` | `inputs` | both sample topics | SensorSample topics to merge (`imu_inputs` adds sensor_msgs/Imu topics; an Imu whose `linear_acceleration_covariance[0]` is −1 has no acceleration and is skipped and counted) |
 | | `max_delay_s` | 1.5 | longest a sample waits for slower streams before it is released anyway; above the children's 1 s RECAL halt, so a seed does not reorder `/timeline` |
@@ -141,9 +145,9 @@ yaml uses them too except where the last column says otherwise.
 | | `max_future_s`, `max_past_s` | 5.0, 5.0 | a stamp more than `max_future_s` after its own arrival is dropped and counted (`future`); one more than `max_past_s` before it is released at once, flagged late, without holding the others back (`stale`); 0 turns a check off |
 | | `reference`, `compare` | `direct_imu:0:1`, `[bear_ptp:3:1, bear_ptp:2:128]` | what the lags are measured against, and of what; accelerometer streams only |
 | | `mode` | `events` | `events`: a lag per bump of the reference over `event_window_s` centred on it, and their running median; `window`: a lag over the last `window_s` every `period_s`, where the largest shake in the window decides it and every window holding it repeats it (on hardware, 2026-10-30: gentle bumps ±0.8 ms, one hard knock ±4 ms) |
-| | `event_threshold`, `event_window_s`, `event_min_gap_s` | 0.5, 1.0, 0.3 | `events` mode: a bump is \|a\| this far (m/s²) from its 1 s running median; seconds of signal per bump; a bump suppresses smaller ones this close |
+| | `event_threshold`, `event_window_s`, `event_min_gap_s` | 0.5, 1.0, 0.3 | `events` mode: a bump is \|a\| this far (m/s²) from its 1 s running median; seconds of signal per bump (`test_setup.yaml`: 0.1, the impact itself, since boards on foam tape ring at different frequencies after it; needs 20 samples of each stream, 200 Hz and up); a bump suppresses smaller ones this close |
 | | `event_median_n`, `event_median_min`, `event_max_age_s` | 10, 5, 300.0 | `events` mode: bumps in the published median, how many valid ones before it is valid, and how old one may be. The median is published every `period_s`; it turns invalid when too few recent bumps are valid, or when `event_median_min` bumps in a row match at the edge of the lag range (the lag has left it, e.g. a clock step) |
-| | `window_s`, `period_s`, `max_lag_ms` | 10.0, 2.0, 50 | `window` mode's signal per estimate; time between looks (both modes); lags searched. `test_setup.yaml` sets `window_s` 8.0 and `max_lag_ms` 30 |
+| | `window_s`, `period_s`, `max_lag_ms` | 10.0, 2.0, 50 | `window` mode's signal per estimate; time between looks (both modes); lags searched. `test_setup.yaml` sets `window_s` 8.0 and `max_lag_ms` 10 |
 | | `min_correlation`, `min_peak_margin` | 0.8, 0.1 | an estimate is invalid below this peak correlation, or when another lag outside the peak scores within `min_peak_margin` of it (two candidate alignments; 0 = off) |
 | | `edge_guard_s`, `max_edge_ratio` | 0.5, 2.0 | invalid when the reference's shake energy within `edge_guard_s` of either end of the window is more than `max_edge_ratio` times its average density: an event cut by the window edge gets matched against the wrong part of the other stream (a "valid" −127 ms at r 0.66 on the bench). A bump's 1 s window uses at most 0.125 s; 0 = off |
 | | `csv_path` | `""` | write every released sample to this CSV (`overlay` plots it) |
@@ -186,6 +190,95 @@ stamps are useless until chrony has synchronised. If the Pi is more than
 5 s off the PC, the stitcher on the PC drops every direct sample as
 `future` (or releases them all as `stale`, if behind), and its 5 s stats
 line says so.
+
+### The radio as the clock: a mesh child on the Pi
+
+The mesh already keeps every child within tens of µs of the master over the
+nRF24 radio, and the master on the PC's clock. A child plugged into the
+Pi's USB is therefore a clock source for the Pi, as a GPS receiver would
+be: the radio carries the time, ROS carries the samples, and NTP between
+the hosts no longer decides anything. This is the setup to use over Wi-Fi,
+where chrony cannot see the link's asymmetry: on 2026-11-02 the Pi's chrony
+reported itself within 25 µs of the PC while it was 1.37 ms behind the
+mesh, and with the mesh as its reference the old NTP server read 1.3 to
+4 ms off.
+
+```
+ PC ──USB── master (node 0) ┄┄ nRF24 ┄┄ node 2 + MPU6050   (data over the radio → /bear_ptp/samples)
+                              ┄┄ nRF24 ┄┄ node 3, no sensor ──USB── Pi: bear-mesh-time → chrony → system clock
+                                                                    └─ any driver (direct IMU, lidar, ...) → ROS
+```
+
+Any child image answers `PING <token>` on its USB with its wall time at the
+instant it read the ping, `"w2"`, from the same mapping its sample frames
+are stamped with (once it is `SYNCED`; Bear_PTP `src/host_time.c`).
+`bear_ptp_host.timesource` owns that child's port, fits it
+(`bear_ptp_host/meshtime.py` `MeshClock`: the child's timer against the
+host's CLOCK_MONOTONIC_RAW from the fastest round trips, and the child's
+own timer → wall time mapping, which the pong gives exactly) and once a
+second hands chrony a (mesh time, system time) pair through its
+shared-memory reference clock. chrony then steers the Pi's **system
+clock** onto the mesh's, so every program on the Pi stamps on it: the
+`direct_imu` node with no option at all (clock 3), a lidar or camera
+driver, `rosbag`, every ROS node in the container (which shares the host's
+clock). The sensor and its controller can be anything; the time sync is a
+service of the host, not of the sensor.
+
+On the Pi's own OS (not in the container), with chrony, python3 and
+python3-serial installed, once:
+
+```bash
+sudo pi/install_mesh_time.sh /dev/serial/by-id/usb-Raspberry_Pi_Pico_<child>-if00
+journalctl -u bear-mesh-time -f     # "mesh - host" every 10 s
+chronyc sources                     # MESH marked '*'
+```
+
+It adds `/etc/chrony/conf.d/bear-mesh.conf` (`refclock SHM 0 ... refid MESH
+... prefer`; the NTP server lines stay as the fallback while the child is
+unsynced or unplugged) and `bear-mesh-time.service`, which reopens the port
+after an unplug and attaches chrony's segment whenever chrony has made it.
+Flash the child from any child image (one without sensors attached sends
+nothing; `-DBEAR_SENSORS_NODE3=""` builds one without drivers), and leave
+`MESH_CLOCK_PORT` in `docker/.env` empty: the service owns the child's
+port. `python3 -m bear_ptp_host.timesource <port>` (or Bear_PTP's
+`tools/mesh_time_source.py`) without `--shm` only measures how far the host
+is from the mesh.
+
+**Alternatively, per node:** `direct_imu`'s `mesh_clock_port` runs the same
+`MeshClock` inside the node and stamps that one device's samples on the mesh
+directly (clock 4), leaving the system clock alone. It follows a mesh step
+from the next pong rather than through chrony's slew, but nothing else on
+the host gets the mesh's time, and it cannot share the child's port with
+the service: use one or the other.
+
+What limits it, measured 2026-11-02 (Pi 4 on Wi-Fi, node 3 a time-only
+child on its USB):
+
+| Measurement | Result |
+|---|---|
+| Pi system clock against the mesh, chrony on `MESH` (service's 10 s medians) | −16 to +26 µs; single samples up to +39 µs after a mesh step |
+| Service's fit of the child | residual 8–14 µs, ready 4–5 s after start |
+| The same chain against node 2 on the PC, against the PC's own clock (which seeds the master) | +188 µs constant, stdev 15 µs |
+| Taps, node 2's MPU6050 against the Pi's direct BNO085, on the in-node mesh clock | 30 bumps, median +678 µs |
+| The same on the system clock steered by the service | 15 bumps, median +341 µs |
+
+The constant in the third row is what a PING exchange cannot see: the
+board reads `t2` only when its main loop gets to the PING, so the wait sits
+on one leg, and the host takes half the round trip as the instant. It is
+steady, so it reads as a fixed offset per board, not as noise. The taps
+agree to well under a millisecond, but they cannot resolve the clock any
+finer: the MPU6050 at 250 Hz under-samples a 2 ms impact and at ±2 g it
+clipped on most taps, so single bumps scatter by ±0.4 ms whatever the
+clock. A shared GPIO edge (or a PPS output from the child into the Pi's
+`pps-gpio`, which would also remove the USB constant) is the test that
+measures the chain itself.
+
+In the simulator (one host, 2026-11-02), the master seeded 3 ms ahead of
+the host's clock (`--seed-offset-us 3000`, a second host's clock 3 ms off),
+a child on its own port (`--child 2`), noise 0.005, node 3 and the direct
+IMU without error, 133 bumps after the first 40 s: node 3 against a direct
+IMU on the host's clock read median **+3009 µs** (stdev 58); on the in-node
+mesh clock, median **−20 µs** (stdev 54, range −210 to +401).
 
 ### chrony (any NIC, tens of µs on a quiet LAN)
 
@@ -622,10 +715,14 @@ only the direct IMU, in its ROS container:
    belongs to the included `mesh.launch.py` and is overwritten by it.
 4. Afterwards, with the same lag search as the stitcher (overlay's own
    default is ±50 ms):
-   `ros2 run bear_ptp_timeline overlay /tmp/two_host.csv --align --max-lag-ms 30`
+   `ros2 run bear_ptp_timeline overlay /tmp/two_host.csv --align --max-lag-ms 10`
    (or the `max_lag_ms` given to the launch).
 
-**Nothing in ROS synchronises the two clocks.** ROS carries each stamp as
+**Nothing in ROS synchronises the two clocks**, unless the Pi takes the
+mesh's time through a child of its own
+([the radio as the clock](#the-radio-as-the-clock-a-mesh-child-on-the-pi):
+`bear-mesh-time.service`, or `MESH_CLOCK_PORT`); then the lag below is the
+chain's error alone, with no host offset in it. Otherwise ROS carries each stamp as
 its publisher wrote it, so the direct IMU's stamps are on the direct host's
 clock and the mesh's on the mesh host's. With the two BNO085s bolted
 together, the stitcher's lag is therefore the offset between the two hosts'
@@ -635,7 +732,7 @@ as it happens: a few ms for a stream from this host; for the other host's
 stream, its latency plus the network minus how far the other host's clock
 is ahead of this one, so it reads smaller than this host's own streams by
 that lead, and negative once the lead exceeds the transit time.
-`mesh_station.launch.py` searches lags of ±30 ms (launch argument
+`mesh_station.launch.py` searches lags of ±10 ms (launch argument
 `max_lag_ms`, which overrides the yaml's value): with chrony the hosts
 agree to well under a millisecond, and a wider search only admits far
 peaks that a cut or repeated event can produce. Two hosts on independent

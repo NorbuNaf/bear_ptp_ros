@@ -24,6 +24,7 @@ CLOCK_UNKNOWN = 0
 CLOCK_MESH_SYNCED = 1
 CLOCK_MESH_CONVERGED = 2
 CLOCK_HOST_FIT = 3
+CLOCK_MESH_FIT = 4
 
 # Sequence numbers: a mesh child counts its frames in a uint16
 # (data_frame_t.seq), a direct IMU its printed sample lines in a uint32.
@@ -210,17 +211,19 @@ def mesh_sample_fields(frame, stream, received_unix_us, frame_id):
                    frame["lost"], frame["status"], frame["clock"])
 
 
-def direct_sample_fields(sample, stamp_unix_us, stream, received_unix_us, frame_id, lost=0):
+def direct_sample_fields(sample, stamp_unix_us, stream, received_unix_us, frame_id, lost=0,
+                         clock=CLOCK_HOST_FIT):
     """SensorSample fields for one direct-IMU sample already placed on the
-    host's realtime clock (DirectSampleEvent.stamp_unix_us), or None if it
-    is not (the clock fit is not ready) or would not fit. `lost` is the
-    device's own count of samples it dropped (its status line's overruns):
-    those never reached the USB line, so no seq gap shows them."""
+    host's realtime clock, or on the mesh's (DirectSampleEvent.stamp_unix_us;
+    `clock` says which), or None if it is not (the clock fit is not ready)
+    or would not fit. `lost` is the device's own count of samples it
+    dropped (its status line's overruns): those never reached the USB line,
+    so no seq gap shows them."""
     if stamp_unix_us is None or not stampable(stamp_unix_us) or not stampable(received_unix_us):
         return None
     return _fields(stamp_unix_us, received_unix_us, frame_id, SOURCE_DIRECT, 0, 0,
                    sample["report"], stream, sample["v"], sample["seq"],
-                   min(max(int(lost), 0), U32_MAX), sample["status"], CLOCK_HOST_FIT)
+                   min(max(int(lost), 0), U32_MAX), sample["status"], clock)
 
 
 def imu_fields(report, values, unit):

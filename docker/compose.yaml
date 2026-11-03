@@ -7,9 +7,10 @@
 #   docker compose up                       # direct_imu.launch.py
 #   docker compose exec bear_ptp bash       # a ROS shell next to it
 #
-# Expects Bear_PTP/ and bear_ptp_ros/ side by side (BEAR_PTP_DIR moves it),
-# and chrony on the Pi's own OS: the container uses the Pi's clock and does
-# not set it. See README.md, "Raspberry Pi 4 (Docker)".
+# Expects Bear_PTP/ and bear_ptp_ros/ side by side (BEAR_PTP_DIR moves it).
+# The stamps are on the Pi's own clock (chrony on the Pi's OS; the container
+# does not set it), or with MESH_CLOCK_PORT on the mesh's, through a mesh
+# child on the Pi's USB. See README.md, "Raspberry Pi 4 (Docker)".
 name: bear_ptp_ros
 services:
   bear_ptp:
@@ -54,10 +55,12 @@ services:
       DDS_THIS_IP: ${DDS_THIS_IP:-}
       DDS_PEER_IP: ${DDS_PEER_IP:-}
       DIRECT_PORT: ${DIRECT_PORT:-}
+      MESH_CLOCK_PORT: ${MESH_CLOCK_PORT:-}
     # port:= only when DIRECT_PORT is set: ros2 launch refuses an empty
-    # `port:=`, and the launch file's own default ("") auto-detects. $$ hands
-    # the expansion to the container's bash rather than to compose.
-    command: ["bash", "-c", "exec ros2 launch bear_ptp_bringup direct_imu.launch.py $${DIRECT_PORT:+port:=$$DIRECT_PORT}"]
+    # `port:=`, and the launch file's own default ("") auto-detects. The
+    # same for mesh_clock_port:=, whose default ("") is no mesh clock. $$
+    # hands the expansion to the container's bash rather than to compose.
+    command: ["bash", "-c", "exec ros2 launch bear_ptp_bringup direct_imu.launch.py $${DIRECT_PORT:+port:=$$DIRECT_PORT} $${MESH_CLOCK_PORT:+mesh_clock_port:=$$MESH_CLOCK_PORT}"]
 
 volumes:
   build:

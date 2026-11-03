@@ -103,6 +103,7 @@ SIM_ARGS = ("--usb-out-us %d --usb-in-us %d --direct-usb-out-us %d --direct-usb-
 SIM_DELIVERY_US = 3_000     # the simulator's child acquisition -> USB line, +- 1 ms
 LAG_TOLERANCE_US = 80.0
 WINDOW_S = 8.0
+SIM_EVENT_WINDOW_S = 1.0
 PERIOD_S = 2.0
 SIM_NOISE = 0.005
 
@@ -145,8 +146,12 @@ def write_config():
     with open(os.path.join(share, "config", "test_setup.yaml")) as f:
         params = yaml.safe_load(f)
     stitcher = params["stitcher"]["ros__parameters"]
+    # The simulator's sensors run at 100 and 127 Hz: a bump's window must
+    # hold 20 samples of each, so 1 s here where the shipped file's 0.1 s
+    # suits the hardware's 250 and 500 Hz.
     stitcher.update({"reference": REFERENCE, "compare": list(EXPECTED_LAG_US),
-                     "window_s": WINDOW_S, "period_s": PERIOD_S})
+                     "window_s": WINDOW_S, "period_s": PERIOD_S,
+                     "event_window_s": SIM_EVENT_WINDOW_S})
     params["mesh_bridge"]["ros__parameters"]["reseed_s"] = RESEED_S
     with open(CONFIG_PATH, "w") as f:
         yaml.safe_dump(params, f)

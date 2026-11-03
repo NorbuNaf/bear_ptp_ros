@@ -1,0 +1,17 @@
+# This host's clock on the Bear_PTP mesh's (bear_ptp_host.timesource).
+# Template: pi/install_mesh_time.sh fills in @USER@, @HOST_DIR@ and @PORT@.
+[Unit]
+Description=Bear_PTP mesh time to chrony (this host's clock on the nRF mesh's)
+After=chrony.service
+Wants=chrony.service
+
+[Service]
+User=@USER@
+SupplementaryGroups=dialout
+Environment=PYTHONPATH=@HOST_DIR@
+ExecStart=/usr/bin/python3 -u -m bear_ptp_host.timesource @PORT@ --shm 0
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

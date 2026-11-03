@@ -22,8 +22,8 @@ rclpy = pytest.importorskip("rclpy")
 pytest.importorskip("bear_ptp_msgs.msg")
 
 from bear_ptp_host.link import (CapsEvent, ClockEvent, DataEvent, DirectCapsEvent,  # noqa: E402
-                                DirectSampleEvent, DirectStatusEvent, ErrorEvent, MasterLink,
-                                SeedEvent, StatusEvent)
+                                DirectImuLink, DirectSampleEvent, DirectStatusEvent, ErrorEvent,
+                                MasterLink, MeshClockEvent, SeedEvent, StatusEvent)
 from bear_ptp_host.protocol import (parse_caps, parse_data, parse_direct_caps,  # noqa: E402
                                     parse_direct_sample, parse_direct_status, parse_status)
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus  # noqa: E402
@@ -454,6 +454,87 @@ def test_direct_imu_clock_not_ready_warns(context):
         array = node.publish_diagnostics()
         assert by_name(array, "direct_imu: clock").level == DiagnosticStatus.WARN
         assert by_name(array, "direct_imu: device").level == DiagnosticStatus.WARN
+    finally:
+        node.close()
+        node.destroy_node()
+
+
+CHILD_STATUS = {
+    "node": 2, "state": "CONVERGED", "local_us": 4_000_000, "world_us": T0, "delta_us": -3,
+    "offset_us": T0 - 4_000_000, "tof_us": 900, "rtt_us": 1800, "rtt_floor_us": 1750,
+    "skew_ppm": -12.0, "obs": 40, "kept": 38, "fit": 32, "session": 7,
+    "sample_local_us": 3_990_000, "sync_interval_us": 65_000_000, "epoch": 3, "radio": True,
+}
+MESH_READY = dict(CLOCK_READY, ready=True, bursts=9, mesh_pairs=8, mesh_rate_ppm=-12.0,
+                  mesh_steps=1, last_step_us=-35, unsynced=0, stale=0,
+                  mesh_minus_realtime_us=-2870)
+
+
+def test_direct_imu_on_the_mesh_clock(context):
+    """mesh_clock_port set: a second link on the child's port, samples
+    marked CLOCK_MESH_FIT, the mesh clock in /diagnostics -- and a failure
+    of the child's link is its own, not the direct IMU's."""
+    factory, mesh_factory = Factory(), Factory()
+    node = DirectImu(link_factory=factory, mesh_link_factory=mesh_factory, retry_s=0.1,
+                     context=context, parameter_overrides=[
+                         Parameter("mesh_clock_port", value="/dev/serial/by-id/child"),
+                         Parameter("port", value="/dev/serial/by-id/direct")])
+    h = Harness(context, node, [("/direct_imu/samples", SensorSample)])
+    try:
+        assert node.mesh_clock is not None
+        # The real direct link would stamp through the mesh clock.
+        real = node.make_link()
+        assert isinstance(real, DirectImuLink) and real.timebase == node.mesh_clock.to_mesh
+        assert h.matched(node.samples_pub)
+        link = factory.wait_running(1)
+        mesh = mesh_factory.wait_running(1)
+        array = node.publish_diagnostics()
+        assert by_name(array, "direct_imu: mesh clock").level == DiagnosticStatus.WARN
+
+        mesh.events.put(ev(StatusEvent, 0, row=parse_status(json.dumps(CHILD_STATUS))))
+        mesh.events.put(ev(MeshClockEvent, 1, stats=MESH_READY))
+        link.events.put(ev(ClockEvent, 2, stats=CLOCK_READY))
+        link.events.put(ev(DirectSampleEvent, 3, sample=direct_sample(1, 1, 9_000_000, [0, 0, 2510]),
+                           stamp_unix_us=T0 - 1500))
+        got = h.got["/direct_imu/samples"]
+        assert h.spin_until(lambda: len(got) == 1 and node.mesh_ready)
+        assert got[0].clock == SensorSample.CLOCK_MESH_FIT
+        assert stamp_us(got[0].header.stamp) == T0 - 1500
+
+        array = node.publish_diagnostics()
+        meshd = by_name(array, "direct_imu: mesh clock")
+        assert meshd.level == DiagnosticStatus.OK, meshd.message
+        assert "-2870 us from realtime" in meshd.message
+        mv = values(meshd)
+        assert (mv["child_node"], mv["child_state"], mv["child_session"]) == ("2", "CONVERGED", "7")
+        assert (mv["mesh_steps"], mv["last_step_us"], mv["mesh_pairs"]) == ("1", "-35", "8")
+        assert mv["port"] == "-"   # the fake factory opens nothing
+
+        mesh.events.put(ev(ErrorEvent, 5, error=OSError("child unplugged")))
+
+        def mesh_error_published():
+            return any(s.name == "direct_imu: mesh clock" and s.level == DiagnosticStatus.ERROR
+                       and "child unplugged" in s.message
+                       for s in node.publish_diagnostics().status)
+        assert h.spin_until(mesh_error_published)
+        # The direct IMU's own link is still up, and the child's is reopened.
+        assert values(by_name(node.publish_diagnostics(), "direct_imu: device"))["link"] == "up"
+        mesh_factory.wait_running(2)
+        # Back once the new link says anything.
+        mesh_factory.links[1].events.put(ev(MeshClockEvent, 6, stats=MESH_READY))
+        assert h.spin_until(lambda: node.mesh_link_error is None)
+    finally:
+        h.close()
+
+
+def test_direct_imu_without_a_mesh_clock_has_no_mesh_diagnostic(context):
+    node = DirectImu(link_factory=Factory(), context=context)
+    try:
+        assert node.mesh_clock is None and node.mesh_runner is None
+        names = [s.name for s in node.publish_diagnostics().status]
+        assert "direct_imu: mesh clock" not in names
+        node.port = "/dev/serial/by-id/direct"
+        assert node.make_link().timebase is None
     finally:
         node.close()
         node.destroy_node()

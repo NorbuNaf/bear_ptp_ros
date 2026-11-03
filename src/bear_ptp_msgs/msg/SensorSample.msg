@@ -1,9 +1,11 @@
 # One sensor sample, stamped with the instant it was ACQUIRED, on the shared clock.
 #
-# header.stamp is acquisition time in the system realtime clock of the host
-# that owns the device (the same clock the ROS graph uses, disciplined to the
-# single time source by chrony/PTP). It is never the time the bytes arrived:
-# that is `received`, kept for latency diagnostics only.
+# header.stamp is acquisition time in Unix time: on the mesh's clock for a
+# mesh child (CLOCK_MESH_*) and for a direct device mapped through a mesh
+# child (CLOCK_MESH_FIT), otherwise on the system realtime clock of the host
+# that owns the device (CLOCK_HOST_FIT). It is never the time the bytes
+# arrived: that is `received`, the receiving host's clock, kept for latency
+# diagnostics only.
 std_msgs/Header header
 
 # Where the sample came from.
@@ -34,6 +36,7 @@ uint8 CLOCK_UNKNOWN = 0
 uint8 CLOCK_MESH_SYNCED = 1     # mesh child with a clock fit
 uint8 CLOCK_MESH_CONVERGED = 2  # mesh child whose fit has converged
 uint8 CLOCK_HOST_FIT = 3        # device clock mapped by the host from PING round trips
+uint8 CLOCK_MESH_FIT = 4        # as CLOCK_HOST_FIT, then onto the mesh's clock through a mesh child on the same host
 uint8 clock
 
 # Host system time when the first byte of this sample's line arrived (diagnostic).
