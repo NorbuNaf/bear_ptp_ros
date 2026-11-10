@@ -11,8 +11,9 @@ It also checks the stamps against the physics. Accelerometers on the same
 body feel the same shakes, and the lag that lines up each compared
 stream's |a| with the reference stream's is published on
 /timeline/alignment and logged. If every clock in the chain is right that
-lag is ~0 (less what a sensor's own filter delays, e.g. ~5 ms for the
-MPU6050's DLPF). In `events` mode (the default) every bump of the
+lag is ~0 (less any filter delay a sensor's firmware leaves in its
+stamps, e.g. an MPU6050 whose BEAR_MPU6050_LAG_US does not match its
+DLPF). In `events` mode (the default) every bump of the
 reference is measured on its own, over event_window_s centred on it, and
 published as "<stream> (bump)"; the median of the last event_median_n
 valid bumps is published under the stream's own id, once per new bump.

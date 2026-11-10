@@ -9,7 +9,7 @@ whole chain (mesh sync, PC seed, host clock fit, USB stamping).
 
 The magnitude |a| is compared rather than the axes because it does not
 depend on how each board is mounted. The two sensors sample at different,
-jittery rates (100 Hz MPU6050, ~127 Hz BNO085), so both are first resampled
+jittery rates (e.g. 500 Hz MPU6050, ~500 Hz BNO085), so both are first resampled
 onto one common grid by linear interpolation at their exact stamps;
 gravity and slow drift are removed with a straight-line fit so only the
 shakes correlate. The peak of the normalised cross-correlation is then

@@ -641,10 +641,17 @@ real boards.
    its own comes as `bear_ptp:3:1 (bump)`); `lag_us` is how late node 3's
    stamps are against the direct IMU's, which the host maps onto its own
    clock, with correlation near 1.
-5. Compare BNO085 to BNO085. The MPU6050 (node 2) is stamped at its
-   data-ready edge, after its digital low-pass filter has delayed the
-   signal by about 5 ms that nothing corrects, so `bear_ptp:2:128` reads
-   several ms late for a reason that has nothing to do with the clocks.
+5. Compare BNO085 to BNO085 where you can. The MPU6050 (node 2) is
+   stamped at its data-ready edge less `BEAR_MPU6050_LAG_US`, its filter's
+   delay as calibrated against the direct BNO085 (Bear_PTP's defaults:
+   500 Hz, DLPF 1, 2200 µs; on 2026-11-09 node 2 then read 0 ± 0.25 ms
+   against it, per axis and band-limited, on the axis the taps excited).
+   The stitcher's |a| lag for `bear_ptp:2:128` mixes all three axes and
+   the mount's ringing into one number, so it scatters more than that.
+   Built with another DLPF or rate, the calibration no longer holds, and
+   `bear_ptp:2:128` reads off by the difference for a reason that has
+   nothing to do with the clocks. Its range is ±2 g: taps that clip it
+   give no usable lag.
 6. Plot it: `ros2 run bear_ptp_timeline overlay /tmp/bench.csv --align`.
 
 ## Two hosts: the mesh on the PC, the direct IMU on the Pi

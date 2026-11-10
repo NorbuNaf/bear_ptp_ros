@@ -27,8 +27,9 @@ NTP clients can be tens of ms apart: widen it (200) until chrony is set
 up, since a lag outside the search is reported invalid rather than found.
 It overrides the stitcher's max_lag_ms in the config file, and its
 reference (default direct_imu:0:1, the direct BNO085's accelerometer;
-direct_imu:0:128 for a direct MPU6050, whose ~5 ms filter delay then
-shows in every lag). plot:=false
+direct_imu:0:128 for a direct MPU6050, whose filter delay shows in
+every lag unless its BEAR_MPU6050_LAG_US matches its DLPF and rate).
+plot:=false
 leaves the window out (a host without a display). The port argument is
 master_port: `--show-args` also lists the included mesh.launch.py's
 `port`, which this file overwrites with master_port.
