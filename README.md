@@ -826,8 +826,12 @@ and never decoded by the node. Its other sensor modes are 1280×720 at 60 fps
 (a centre crop) and 640×480 at 120 fps; each mode has exactly one frame
 interval, and its YUYV output runs at 6–9 fps at HD sizes.
 
-**None of this has run on real hardware yet** (2026-11-11): no camera, GPIO
-line or LED, on the Pi or the PC. See [Camera: known
+First run on hardware 2026-11-21: the ELP (32e4:9230) on the Pi 4, its
+clock on the mesh through `bear-mesh-time.service`, an LED on GPIO17 behind
+a paper diffuser. 1080p MJPEG at 29.83 fps (period 33521.8 µs), the fit
+settled on every frame after ~2.5 min; the LED calibration gave
+`delay_us` −16504 and `readout_us` 32705 (two runs 59 µs apart, now in
+`camera.yaml`). Not yet run on the PC. See [Camera: known
 limits](#camera-known-limits).
 
 ### The stamp
@@ -1376,6 +1380,176 @@ v4l2-ctl -d <device> --list-formats-ext         # MJPG 1920x1080 at 30, 1280x720
 v4l2-ctl -d <device> --list-ctrls               # auto_exposure, exposure_time_absolute, ...
 cat /sys/module/uvcvideo/parameters/hwtimestamps  # 0: the default
 ```
+
+### Watching it live, and recording it
+
+**Live, from the PC.** `camera.launch.py` (and so the `camera` service)
+also starts `camera_preview` next to the camera (`preview:=false` leaves it
+out). It keeps one frame every 0.2 s, shrinks it to 480×270 and publishes
+it on `/camera/preview/compressed`, best effort: ~17 KB a frame, ~80 KB/s.
+On the PC:
+
+```bash
+export FASTRTPS_DEFAULT_PROFILES_FILE=$PWD/config/fastdds_pc.xml   # with the Pi on Wi-Fi
+pixi run bash -c 'source install/setup.bash && ros2 run bear_ptp_camera camera_view'
+```
+
+The window draws the newest preview frame, titled with its stamp (the time
+of day it was exposed, on the Pi's clock), its age on arrival (latency plus
+however far the Pi's clock is behind the PC's) and the rate frames arrive
+at. Space or a click pauses on a frame; S saves the frame on screen to the
+current directory (`save_dir`), named by its stamp.
+
+Do not watch the full-size stream (`/camera/image_raw/compressed`) from the
+PC over Wi-Fi. 1080p30 is ~7 MB/s; the PC got ~6 frames a second of it,
+and the bytes it pulled held up `uvc_camera`'s publisher until its queue
+dropped frames for every subscriber, a recording on the Pi included: 160
+in a few minutes (2026-11-21). The preview never sends the full stream
+across, and its input is best effort, so it can never hold up the camera:
+with the PC watching the preview for 60 s the camera dropped none of 2058
+frames. Measured on the Pi 4 (2026-11-21): `camera_preview` takes 22 % of
+one core (26 ms to shrink a frame, plus taking in all 30 frames a second),
+`uvc_camera` 9 %; the PC received 4.4 preview frames a second over Wi-Fi
+(best effort: a lost one is not resent), 74 ms after exposure.
+`/diagnostics` `camera_preview: preview` gives its rate, size, frames
+failed and `mean_shrink_ms`. `rate_hz`, `width` and `quality` are in
+`camera.yaml`'s `camera_preview` section.
+
+**Recording, for every frame at full size.** Nothing stores the images
+unless something records them. Record on the Pi, inside the camera's
+container and into the checkout (anything elsewhere in a container goes
+with it), from `bear_ptp_ros/docker`:
+
+```bash
+docker compose exec camera /opt/bear_ptp/entrypoint.sh \
+    ros2 bag record -o /ws/bear_ptp_ros/bags/<name> \
+    /camera/image_raw/compressed /camera/frame_timing /camera/camera_info
+```
+
+Ctrl-C ends it. At 1080p30 it is ~6.8 MiB/s, ~24 GB an hour: check `df -h`
+(a 32 GB card with the system on it holds about half an hour; record to a
+USB SSD for longer). A 16.5 s test kept all 494 frames. The bag is owned by
+root (the container's user); copy it to the PC and export the frames as
+JPEG files:
+
+```bash
+rsync -a <pi>:bear_ptp_ros/bags/<name> ~/bags/
+pixi run bash -c 'source install/setup.bash && python scripts/bag_to_jpeg.py ~/bags/<name>'
+eog ~/bags/<name>_jpg          # arrow keys step frame by frame
+```
+
+`scripts/bag_to_jpeg.py` writes each frame as the camera sent it (no
+re-encoding) as `<index>_<stamp>.jpg`, the stamp on the same clock as the
+IMU samples, and `frames.csv` with each frame's stamp, driver sequence,
+`fit_settled`, `provisional` and `skipped`. Frames from the camera's first
+~2.5 minutes have `fit_settled` 0: their stamps may be a few ms off, so
+start the camera that long before the part that matters. `--every N`,
+`--start` and `--end` (s from the first frame) export a part.
+
+### Checking a bump frame by frame (`camera_review`)
+
+To see whether the frame the IMU says a bump happened in is the frame the
+image moves in, record the camera and the IMU together, then review the
+recording on the PC. The live preview cannot show it: it carries one frame
+in six.
+
+1. On the Pi, with the camera running for ~2.5 min already (its fit
+   settled) and the IMU's node up (`docker compose up -d bear_ptp` for the
+   direct IMU; node 2's `/bear_ptp/samples` comes from the PC's bridge),
+   record everything into one bag, from `bear_ptp_ros/docker`:
+
+   ```bash
+   docker compose exec camera /opt/bear_ptp/entrypoint.sh \
+       ros2 bag record -o /ws/bear_ptp_ros/bags/taps1 \
+       /camera/image_raw/compressed /camera/frame_timing /camera/camera_info \
+       /direct_imu/samples /bear_ptp/samples
+   ```
+
+   Tap the rig sharply, a second or more apart, then Ctrl-C. A short manual
+   exposure (`exposure_us: 2000` in `camera.yaml`'s `uvc_camera`, then
+   restart the camera) keeps the image sharp and the onsets honest (see
+   [the tap test](#the-tap-test-a-check)); auto exposure in a dim room can
+   run to tens of ms.
+2. On the PC:
+
+   ```bash
+   rsync -a <pi>:bear_ptp_ros/bags/taps1 ~/bags/
+   pixi run bash -c 'source install/setup.bash && ros2 run bear_ptp_camera camera_review ~/bags/taps1'
+   ```
+
+   `--imu bear_ptp:2:128` picks the reference accelerometer (default
+   `direct_imu:0:1` when recorded); several bags may be given (the camera's
+   from the Pi, the IMU's from the PC). The frames are written once to
+   `~/bags/taps1_review/frames/` (reused next time) and decoded small to
+   measure, per band of rows, how much the image moved, at each band's own
+   exposure instant: the tap check's motion trace (`BandMotion`), ~1 ms
+   apart on the IMU's time axis. 608 1080p frames took 3 s on the PC.
+
+It prints, and writes to `taps1_review/taps.csv`, one line per bump in the
+reference |a|: the IMU's onset, the frame and row exposed at that instant,
+the frame and row where the camera's motion begins (within ±100 ms), how
+many frames apart, and the lag (> 0: the camera later):
+
+```
+  #  IMU onset        size  frame at IMU onset        camera onset frame         apart    lag ms  note
+  1  00:46:41.661     19.1  50 row 77                 50 row 88                     +0      +1.4  ok
+  4  00:46:46.183     20.0  186 row 0 (blanking)      186 row 0 (blanking)          +0      -0.7  ok
+```
+
+(synthetic: taps at known instants, 320x240, 2 ms exposure.) A bump is
+timed from its FIRST swing, from where that swing leaves the noise (6
+robust sigma of the quiet baseline, or a tenth of the peak): a knock on a
+table rings (a dip, then a larger swing), and the larger swing's rise came
+28–30 ms after the knock on 5 of 7 real knocks (2026-11-22), almost a
+frame. On those knocks the BNO085 and the MPU6050 put the onset within
+0.7 ms of each other; on one, the BNO085 caught a first swing 31 ms early
+that was within the MPU6050's noise, so the reference IMU matters for a
+soft first swing. A camera onset more than 10 ms
+before the IMU's is flagged, not used: something in view moved first (the
+hand on its way), not the camera jolted by the tap.
+
+Then a window, opened on the first bump:
+
+- the frame, and its change since the frame before (a rolling shutter
+  shows a bump partway down the first frame that catches it: still above
+  the row exposed at the tap, moving below it), with the IMU onset's row
+  drawn across both in cyan and the camera onset's in magenta;
+- a filmstrip of the 7 frames around it, each titled with its time from
+  the bump's IMU onset, the onset's frame outlined cyan with its row drawn;
+- every accelerometer's |a| less its baseline, the camera's motion trace
+  (z), the onsets as dashed lines, and the shown frame's readout shaded;
+- buttons (previous/next bump, previous/next frame, play, whole recording)
+  and a frame slider, which need no keyboard focus. Play runs at ~7 frames
+  a second (a full 1080p redraw takes ~0.1–0.15 s on a desktop), a quarter
+  of real time; slower in the whole view of a long recording.
+  With the window focused: Right/Left a frame (Shift: 10), Up/Down or N/P
+  the next or previous bump, Space play/pause, F the whole recording. A
+  click on the plot or a thumbnail shows that frame.
+
+**Two ways to use it.** With the camera bolted to the IMU's mount and the
+hand out of view, a tap jolts the whole image and the table's camera onset
+is the check: calibrated and on one clock, it lands in the IMU's frame a
+few rows lower (its detection delay: the image must move a few pixels,
+~1–3 ms after a hard tap), or at the next frame's top when the bump came at
+the very end of a readout or in the ~3.5 ms blanking between frames, where
+no row is exposed (the onset is then interpolated across the gap and can
+read up to that much either way). A whole frame or more apart is a mistake:
+`delay_us`, the clocks (`journalctl -u bear-mesh-time` on the Pi), or a
+frame stamped a period off. A bump among frames whose fit had not settled
+is flagged in the table.
+
+With the camera filming the tap itself (a fist on a table, the camera not
+on the IMU's mount), the image does not jolt and the table says so ("the
+camera did not jolt with the IMU ..."): judge by eye in the filmstrip. Mind
+the rolling shutter: the IMU's onset is an instant, which one ROW of a
+frame was exposed at (the cyan line). Rows above it in that frame were
+exposed before the knock, up to 33 ms before at the top. A fist in the top
+rows of the cyan frame is still on its way down; it shows at contact in
+the next frame. Compare the row where the fist is with the cyan row, not
+only the frame numbers. In the first real recording (2026-11-22, 7 knocks,
+the fist in the top third of the image) the IMU put bump 4 at frame 569
+row 870, and the fist reached the table in frame 570, as the rows say it
+should.
 
 ### The LED calibration (`delay_us`, `readout_us`)
 

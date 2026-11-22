@@ -90,15 +90,22 @@ uvc_camera:
     # value per camera, mode (size, rate, format) and host (USB controller,
     # kernel, uvcvideo's hwtimestamps setting): measure again when any of
     # them changes. 0 = not calibrated: the stamps are late or early by the
-    # whole delay, and /diagnostics says so. Not yet measured on the ELP.
-    delay_us: 0.0
+    # whole delay, and /diagnostics says so. Measured 2026-11-21 on the ELP
+    # (32e4:9230) at 1920x1080 MJPG 30 fps on the Pi 4 (kernel 6.18.50,
+    # hwtimestamps=0), LED through a paper diffuser: two camera_led_calib
+    # runs, -16530 (77 edges, rms 216 us) and -16471 (61 edges, rms 225 us,
+    # run with -16530 loaded: stamps 59 us late); their edge-weighted mean.
+    # Repeatable to a few tens of us; rising and falling within ~45 us.
+    delay_us: -16504.0
     # First to last row's readout span, us (0 = unknown). Not used for the
     # frame's stamp (the middle row's); published in FrameTiming so that a
     # consumer can stamp single rows, and camera_tap_calib uses it.
     # camera_led_calib measures it ("put readout_us: N there too"). The
     # OV2710 datasheet's timing gives ~32600 at 1920x1080@30 and ~16100 at
-    # 1280x720@60, if ELP's firmware uses those register values.
-    readout_us: 0.0
+    # 1280x720@60, if ELP's firmware uses those register values. Measured
+    # 2026-11-21 with delay_us above: 32713 and 32694 (row time 30.3 us, top
+    # row first).
+    readout_us: 32705.0
     # Under auto exposure, how often the exposure is read back from the
     # camera for the stamps, Hz. A value read back counts as current for
     # max(2 polls, 0.5 s); after that FrameTiming.exposure_known is false.
@@ -185,6 +192,29 @@ uvc_camera:
     # Seconds between attempts to open the camera (not there, unplugged,
     # busy); each new failure is logged once.
     retry_s: 2.0
+
+# A small, low-rate copy of the images for watching the camera live from
+# another host (camera_view on the PC): one frame every 1/rate_hz s,
+# shrunk to `width` pixels wide, on output_topic. It runs on the camera's
+# host, so the full stream (~7 MB/s at 1080p30) never crosses the network:
+# over Wi-Fi a PC subscribed to the full images holds up uvc_camera's
+# publisher and costs frames for every subscriber, a bag recording on the
+# Pi included. camera.launch.py starts it (preview:=false leaves it out).
+camera_preview:
+  ros__parameters:
+    input_topic: /camera/image_raw/compressed
+    output_topic: /camera/preview/compressed
+    # Preview frames per second at most (5: every 6th frame at 30 fps).
+    rate_hz: 5.0
+    # Width in pixels; the height keeps the frame's aspect (480x270 at 16:9).
+    width: 480
+    # JPEG quality of the preview frames (~15-30 KB each at 480 wide).
+    quality: 70
+    # Best effort on both ends: the preview never holds up uvc_camera, and a
+    # slow link drops preview frames instead of queueing them. A reliable
+    # subscriber (rviz2's default) hears nothing unless output_reliable.
+    input_reliable: false
+    output_reliable: false
 
 led_sync:
   ros__parameters:

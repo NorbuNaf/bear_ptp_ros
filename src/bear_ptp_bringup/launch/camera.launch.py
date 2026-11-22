@@ -34,6 +34,12 @@ Frames FrameTiming marks provisional may still be found a whole number of
 periods off (among them every frame within 1 s of a frame drop the
 driver's sequence did not show); the README's "Camera: known limits" says
 what else a consumer must watch for.
+
+preview:=true (the default) also starts camera_preview, which republishes
+a small copy of every 6th frame (480 px wide, ~5 per second, ~100 KB/s) on
+/camera/preview/compressed for watching the camera live from another host:
+`ros2 run bear_ptp_camera camera_view` there. The full stream never
+crosses the network. preview:=false leaves it out.
 """
 
 import os
@@ -41,6 +47,7 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -55,11 +62,21 @@ def generate_launch_description():
                                           "first capture device offering the pixel format; "
                                           "fake = a synthetic camera"),
         DeclareLaunchArgument("config", default_value=config,
-                              description="parameter file (uvc_camera section)"),
+                              description="parameter file (uvc_camera and camera_preview "
+                                          "sections)"),
+        DeclareLaunchArgument("preview", default_value="true",
+                              description="also run camera_preview: a small ~5 Hz copy of "
+                                          "the images on /camera/preview/compressed"),
         Node(
             package="bear_ptp_camera", executable="uvc_camera", name="uvc_camera",
             output="screen", emulate_tty=True,
             parameters=[LaunchConfiguration("config"),
                         {"device": ParameterValue(LaunchConfiguration("device"), value_type=str)}],
+        ),
+        Node(
+            package="bear_ptp_camera", executable="camera_preview", name="camera_preview",
+            output="screen", emulate_tty=True,
+            parameters=[LaunchConfiguration("config")],
+            condition=IfCondition(LaunchConfiguration("preview")),
         ),
     ])

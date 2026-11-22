@@ -28,6 +28,9 @@ setup(
             "led_sync = bear_ptp_camera.led_sync:main",
             "camera_led_calib = bear_ptp_camera.led_calib:main",
             "camera_tap_calib = bear_ptp_camera.tap_calib:main",
+            "camera_preview = bear_ptp_camera.preview:main",
+            "camera_view = bear_ptp_camera.camera_view:main",
+            "camera_review = bear_ptp_camera.review:main",
         ],
     },
 )
