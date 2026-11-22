@@ -1,0 +1,357 @@
+# Parameters for a UVC camera stamped on the same clock as the IMUs, and the
+# two tools that measure its delay: the camera node (uvc_camera), the LED
+# blinker (led_sync), the LED calibration (camera_led_calib) and the tap
+# check (camera_tap_calib). camera.launch.py, camera_led_calib.launch.py and
+# camera_tap_calib.launch.py load this file (argument `config`), then apply
+# their own arguments on top: they always pass the camera's `device` and,
+# where they have them, `csv_path`, `gpio_line`, `exposure_us`, `inputs`,
+# `reference` and `inputs_reliable`, so those values here only matter
+# when this file is handed to `ros2 run ... --ros-args --params-file`.
+#
+# Defaults are for the ELP 1080p module (OmniVision OV2710, rolling shutter)
+# on the Raspberry Pi 4: MJPEG 1920x1080 at 30 fps, passed through and never
+# decoded by the camera node. The workspace is built with --symlink-install,
+# so the installed copy of this file is a link to this one: edit it here
+# (delay_us and readout_us after a calibration) and restart the launch.
+#
+# Numbers may be written with or without a decimal point (delay_us: -8000
+# works): every node converts them itself. Every parameter is read once, at
+# start, and is read-only: `ros2 param set` is refused, so edit this file
+# (or pass a launch argument) and restart.
+#
+# Every stamp is on the system realtime clock of the host that owns the
+# camera (CLOCK_HOST): the clock a direct IMU on that host stamps on, unless
+# that IMU has a mesh child of its own (direct_imu's mesh_clock_port,
+# MESH_CLOCK_PORT in docker/.env), which puts its samples on the mesh's
+# clock and leaves the system clock, and so the camera, ~1 ms or more away
+# from them over Wi-Fi. On a camera host put the system clock on the mesh
+# with bear-mesh-time.service instead (README, "Camera (UVC) on the same
+# clock"). None of these nodes runs with use_sim_time.
+
+uvc_camera:
+  ros__parameters:
+    # The camera's device node. "" opens the first V4L2 capture device that
+    # offers pixel_format (UVC metadata nodes are skipped); "fake" is a
+    # synthetic rolling-shutter camera for dry runs. /dev/videoN numbers
+    # move with plugging order: name the camera by /dev/v4l/by-path/...
+    # (the USB port it is in) or /dev/v4l/by-id/... (its USB strings). The
+    # ELP has no serial number, so two of them share a by-id name; by-path
+    # tells them apart. Launch argument `device` (all three launch files).
+    device: ""
+    # Image size and frame rate. The driver picks its nearest mode and the
+    # node warns when it differs. The ELP has one frame interval per mode,
+    # and three that map row for row onto the sensor: 1920x1080 at 30 (the
+    # full array), 1280x720 at 60 (a centre crop) and 640x480 at 120 (a
+    # subsampled crop). Its other sizes are scaled by the bridge chip.
+    width: 1920
+    height: 1080
+    fps: 30.0
+    # fourcc. MJPG is published as it came (CompressedImage, "jpeg"). YUYV
+    # runs at 6-9 fps at HD sizes on the ELP.
+    pixel_format: MJPG
+    # Driver buffers, 1-32. With fewer than 4 one may not be free when a
+    # frame starts, and uvcvideo drops that frame (a sequence gap).
+    buffers: 4
+    # Exposure time in us; 0 = auto exposure. Manual is what to use for
+    # timing: the stamp subtracts half the exposure, and under auto
+    # exposure the node only knows it by reading it back (exposure_poll_hz),
+    # so a change shows in the stamps up to one poll late. The camera's unit
+    # is 100 us (the ELP takes 1..5000, 100 us to 0.5 s); the value is
+    # rounded to it and read back, and the stamps use what was read back.
+    # Keep it under the frame period (33.3 ms at 30 fps), or the camera
+    # stretches its frames. Auto on the ELP is its "Aperture Priority" mode
+    # (menu value 3): it refuses plain "Auto" (0), and whether its read-back
+    # follows the auto exposure is not known (README, "Exposure"). Both
+    # calibration launch files override this with their argument
+    # `exposure_us`, manual: camera_led_calib.launch.py 1000,
+    # camera_tap_calib.launch.py 2000.
+    exposure_us: 0.0
+    # exposure_dynamic_framerate: let auto exposure lower the frame rate in
+    # the dark. The ELP powers up with it on; false sets it off at every
+    # open. The frame-period fit needs a steady rate: it refits after a rate
+    # change, and every refit costs fit_min_frames of jittered stamps.
+    dynamic_framerate: false
+    # Further V4L2 controls, "key=value", set last and in this order, after
+    # every open. A key is the v4l2-ctl name of either kernel generation
+    # (exposure_time_absolute or exposure_absolute) or a CID (0x009a0902);
+    # `v4l2-ctl -d <device> --list-ctrls` lists them. Leave the exposure to
+    # exposure_us and dynamic_framerate: a control here wins over them, and
+    # the stamps would not know. Left out: an empty list cannot be written
+    # here. Example (gain instead of a longer exposure; 50 Hz mains):
+    # controls: ["gain=20", "power_line_frequency=1"]
+    #
+    # The camera's pipeline delay, us: from the middle row's readout (the
+    # end of its exposure) to the driver's de-jittered stamp, which uvcvideo
+    # takes when it processes the frame's first USB packet. Measured by
+    # camera_led_calib ("put delay_us: N in camera.yaml (uvc_camera) and
+    # restart it"): put it here and restart the node, which reads it only at
+    # start. It may be negative (a bridge chip that streams rows as they
+    # are read sends the first packet before the middle row is read). One
+    # value per camera, mode (size, rate, format) and host (USB controller,
+    # kernel, uvcvideo's hwtimestamps setting): measure again when any of
+    # them changes. 0 = not calibrated: the stamps are late or early by the
+    # whole delay, and /diagnostics says so. Not yet measured on the ELP.
+    delay_us: 0.0
+    # First to last row's readout span, us (0 = unknown). Not used for the
+    # frame's stamp (the middle row's); published in FrameTiming so that a
+    # consumer can stamp single rows, and camera_tap_calib uses it.
+    # camera_led_calib measures it ("put readout_us: N there too"). The
+    # OV2710 datasheet's timing gives ~32600 at 1920x1080@30 and ~16100 at
+    # 1280x720@60, if ELP's firmware uses those register values.
+    readout_us: 0.0
+    # Under auto exposure, how often the exposure is read back from the
+    # camera for the stamps, Hz. A value read back counts as current for
+    # max(2 polls, 0.5 s); after that FrameTiming.exposure_known is false.
+    # 0 = only once, when the camera opens: under auto exposure every
+    # frame's exposure_known is then false (the value is a guess), and
+    # /diagnostics and the start log say so.
+    exposure_poll_hz: 5.0
+    # The frame-period fit: true stamps each frame from the lower envelope
+    # of a line through the frames' driver times, which removes uvcvideo's
+    # 0-4 ms URB sawtooth and scheduling delay; false uses each frame's own
+    # driver stamp.
+    dejitter: true
+    # Seconds of frames the fit spans. The frames sample only m phases of
+    # the 4 ms URB (3 at 30 fps, 6 at 60, 12 at 120, 1 at 25 or 50), and
+    # the least-delayed of them climbs through 4000/m us (1.33 ms at 30 fps)
+    # and drops back as the camera's crystal beats against the host's: a
+    # URB phase cycle of (4000/m) / (ppm off the URB lock) s, 33 s at 40 ppm
+    # at 30 fps. The fit takes its slope over 4 windows and its intercept
+    # from this one. It holds the stamps within 50 us of the true line plus
+    # a constant (simulated at 30, 60 and 120 fps) once one cycle fits in
+    # fit_window_s, after it has spanned max(fit_window_s, 2 cycles): 120 s
+    # does this for a 30 fps camera at least 11 ppm off the URB lock (5.6
+    # at 60 fps, 2.8 at 120, 33 at 25 or 50). Closer to the lock it wanders
+    # by up to about 1.33 ms at 30 fps, and /diagnostics ("uvc_camera:
+    # timing") says so and names a window that would hold it. A 10 s window
+    # wanders with the envelope by up to ~1.3 ms (simulated: 1.4-1.9 ms peak
+    # to peak). The fit is used once it holds fit_min_frames spanning 1 s
+    # (FrameTiming.fit_ready), and counts as settled once it has held the
+    # true line for 10 s (FrameTiming.fit_settled): max(fit_window_s,
+    # 2 cycles) + 10 s after a start, 130 s for a 30 fps camera 22 ppm or
+    # more off the lock, about 230 s at 12 ppm, never while a cycle is
+    # longer than fit_window_s. Until then the stamps may be up to
+    # 2 x 4000/m us off (2.7 ms at 30 fps; about 1.1-1.3 ms seen in
+    # simulation). "uvc_camera: timing" WARNs until then with what it waits
+    # for; judge the stamps after it. camera_led_calib and camera_tap_calib
+    # wait for it.
+    fit_window_s: 120.0
+    fit_min_frames: 30
+    # Frames this many us earlier than the fit, two in a row, restart it
+    # (the frame rate or the mode changed). Two, because at 30 fps one
+    # frame in three can come up to 1.33 ms early when the URB phase wraps.
+    # Once the fit is ready, a single frame this many us more than 4000/m +
+    # 500 us early restarts it, as no frame of its grid point comes that
+    # early: for the grid point the driver's frame sequence gives (within
+    # 1 s of a drop the sequence did not show, also on the line from before
+    # it), or, placed by time, for the grid point after the latest frame's
+    # with no skip to move back into, or, within 1 s of a skip, for its
+    # grid point on the line from before it (README, "What the driver's
+    # timestamp is, and the frame-period fit").
+    fit_early_reset_us: 1000
+    # header.frame_id of every image, CameraInfo and FrameTiming.
+    frame_id: camera
+    # Images: sensor_msgs/CompressedImage on image_topic + "/compressed",
+    # and with publish_raw a sensor_msgs/Image on image_topic.
+    image_topic: /camera/image_raw
+    # sensor_msgs/CameraInfo, with each image's exact header.
+    camera_info_topic: /camera/camera_info
+    # bear_ptp_msgs/FrameTiming per frame: how its stamp was made (driver
+    # stamp, fitted stamp, delay, exposure, sequence, skips).
+    timing_topic: /camera/frame_timing
+    publish_compressed: true
+    # Also publish decoded frames (rgb8 from MJPEG through Pillow, or YUYV
+    # as it came). Every frame is then decoded here: ~3 ms for a 1080p
+    # frame's luminance alone on an Apple M4, likely tens of ms on a Pi 4
+    # (not measured), so most of a core at 30 fps. Leave it to the
+    # subscriber (`image_transport republish`) where it can.
+    publish_raw: false
+    # Insert the JPEG standard's Huffman tables into MJPEG frames that leave
+    # them out (many UVC cameras do), so any JPEG decoder can read them.
+    insert_dht: true
+    # A camera_calibration yaml (camera_matrix, distortion_coefficients,
+    # ...) for CameraInfo; "" = uncalibrated (zeros, the frame's size). The
+    # ELP's field of view changes with the mode: one file per mode.
+    camera_info_path: ""
+    # Publisher QoS of the images and CameraInfo. Reliable, depth 2: rviz2
+    # and `image_transport republish` subscribe reliably, and a best-effort
+    # subscriber (the calibration tools) hears it too. false (best effort)
+    # for a lossy Wi-Fi link; a reliable subscriber then hears nothing.
+    image_qos_depth: 2
+    image_reliable: true
+    # Publisher QoS of FrameTiming: small messages, all of them wanted.
+    timing_qos_depth: 100
+    timing_reliable: true
+    # Seconds between attempts to open the camera (not there, unplugged,
+    # busy); each new failure is logged once.
+    retry_s: 2.0
+
+led_sync:
+  ros__parameters:
+    # GPIO chip. "" finds the Raspberry Pi's 40-pin header chip by its label
+    # (pinctrl-bcm2711 on a Pi 4, pinctrl-rp1 on a Pi 5, whose number moved
+    # in 2024); /dev/gpiochipN names one; "fake" drives no hardware.
+    gpio_chip: ""
+    # Line offset on that chip; on a Pi the BCM GPIO number. 17 = header pin
+    # 11, next to GND on pin 9. Launch argument `gpio_line`
+    # (camera_led_calib.launch.py).
+    gpio_line: 17
+    # true when the LED lights with the pin LOW (wired from 3.3 V to the
+    # pin); false for pin -> resistor -> LED -> GND.
+    active_low: false
+    # Edges come period_s + uniform(0, jitter_s) apart. The random part is
+    # wider than a frame (33 ms at 30 fps), so the edges land on every row
+    # of the frame rather than locking onto a few. Keep period_s above twice
+    # camera_led_calib's max_lag_ms: an edge needs steady frames either side.
+    period_s: 0.5
+    jitter_s: 0.05
+    # Each edge is bracketed by realtime clock reads right before and right
+    # after the ioctl that sets the line; an edge whose bracket is wider than
+    # this (us) goes out with status 1 (imprecise) and the calibration
+    # ignores it. A 1080p30 row lasts ~30 us.
+    max_span_us: 50
+    # One SensorSample per edge (stream "led_sync:0:0", values [1] on, [0]
+    # off, clock CLOCK_HOST).
+    topic: /led_sync/edges
+    frame_id: led_sync
+    qos_depth: 100
+    reliable: true
+    # Seed of the random intervals; 0 = a different one every run.
+    seed: 0
+
+camera_led_calib:
+  ros__parameters:
+    # The camera node's topics: images from image_topic + "/compressed"
+    # (best effort, which hears a reliable publisher too) and FrameTiming,
+    # paired by their exact stamp.
+    image_topic: /camera/image_raw
+    timing_topic: /camera/frame_timing
+    # led_sync's edges.
+    edges_topic: /led_sync/edges
+    # bear_ptp_msgs/AlignmentEstimate every report_period_s: reference
+    # "led_sync:0:0", other "camera:<frame_id>", lag_us = how late the
+    # camera's stamps are now (> 0 late).
+    alignment_topic: /camera/alignment
+    # Decode at 1/reduce of the rows and columns (1, 2, 4 or 8). Each
+    # decoded row at reduce n mixes n row times, which the ramp fit models
+    # (simulated: the delay within 20 us at 1, 2 and 4 alike). Scaled
+    # decoding saves little of the Huffman decoding, but the rest of the
+    # per-frame work shrinks by n^2: a 1080p frame takes ~6.2 ms at 1 and
+    # ~3.3 ms at 2 on an Apple M4. On a Raspberry Pi 4 (roughly 8-12x
+    # slower, not yet measured) use 2 if decode_dropped grows or
+    # decode_mean_ms is above ~50 ms in /diagnostics ("camera_led_calib:
+    # calibration").
+    reduce: 1
+    # The exponent the camera encoded its pixels with, undone before rows
+    # are compared. A wrong value moves rising and falling edges opposite
+    # ways; their mean (the delay reported) cancels it to first order, and
+    # the log shows both.
+    gamma: 2.2
+    # Edges measured, after the camera's frame fit has settled, before the
+    # result counts as valid.
+    min_edges: 20
+    # Frames whose driver time (stamp + delay_us) lies within this many ms
+    # of an edge are searched for it: the camera's true delay must lie
+    # within max_lag_ms less a frame period and half the readout (~100 ms
+    # at 150, 1080p30); edges past that are skipped as "at the window edge",
+    # and the log says to raise it (keep led_sync's period_s above twice
+    # it). The delay the camera node uses plays no part.
+    max_lag_ms: 150.0
+    # Rows the LED changes by less than this fraction of the best row's
+    # change are left out of the ramp fit.
+    min_contrast: 0.05
+    # Edges further than this many robust sigmas from the row-time line are
+    # outliers.
+    reject_sigma: 4.0
+    # Seconds between published and logged results.
+    report_period_s: 5.0
+    # Seconds of compressed frames kept, for edges that arrive after the
+    # frames around them.
+    ring_s: 2.0
+    # Frames and edges count only once the camera node says its
+    # frame-period fit holds the true line (FrameTiming.fit_settled: see
+    # uvc_camera's fit_window_s above); before that the stamps may be up to
+    # 2 x 4000/m us off (2.7 ms at 30 fps; about 1.1-1.3 ms seen in
+    # simulation), and edges measured on them gave a "valid" result ~1 ms
+    # off. settle_s only adds a wait on top: the fit must also have
+    # run this many seconds since it (re)started (index * period_us); 0 =
+    # as soon as it has settled. When the fit restarts or stops holding
+    # (fit_ready or fit_settled drops, its index goes back: more than 30
+    # frames missing, a rate change, the camera reopened) everything
+    # measured is dropped and the wait begins again. Frames FrameTiming
+    # marks provisional are left out (frames_provisional in /diagnostics):
+    # among them every frame within 1 s of a drop the driver's sequence did
+    # not show, so such a drop costs about a second of edges.
+    settle_s: 0.0
+    # One line per measured edge to this CSV; "" = none. Launch argument
+    # `csv_path` (camera_led_calib.launch.py). In the Pi's container give a
+    # path in the checkout (/ws/bear_ptp_ros/...): its /tmp is deleted with
+    # a `docker compose run --rm` container.
+    csv_path: ""
+
+# camera_tap_calib.launch.py also sets uvc_camera's exposure_us (argument
+# `exposure_us`, default 2000, manual): under a long exposure a hard tap's
+# onset reads EARLY by up to half of it and a gentle one's later, and this
+# node warns when the frames' median exposure is over 5 ms or unknown. It
+# also warns when the reference IMU is stamped through a mesh child of its
+# own (SensorSample.clock 4, direct_imu's mesh_clock_port) and the camera on
+# its host's clock (the lag then holds the offset between the two); for a
+# mesh child's IMU (clock 1 or 2, e.g. bear_ptp:3:1) it only notes, once and
+# in the median's line, that the lag includes the camera host's offset from
+# the mesh (tens of us with bear-mesh-time.service). Frames FrameTiming
+# marks provisional are left out (provisional_skipped; every frame within
+# 1 s of a drop the driver's sequence did not show is, so a tap then goes
+# out invalid). Taps count only once the camera's frame fit has settled
+# (FrameTiming.fit_settled: 130 s or more after the camera starts, with
+# uvc_camera's fit_window_s 120): earlier ones are logged NOT USED and
+# counted (taps_before_fit), and the log says "the camera's frame fit has
+# settled ...: taps count from here" when to start tapping. When the fit
+# restarts, the taps whose window ended within about 2 s (45 periods and
+# 0.5 s) before it are taken out of the median (taps_withdrawn): the
+# frames just before a restart can be off without being provisional. A
+# frame waits up to 2 s of frames (or 240 frames) for its FrameTiming, or
+# a later one's; past that it is left out (timing_late, with a WARN).
+camera_tap_calib:
+  ros__parameters:
+    # The camera node's topics, as for camera_led_calib.
+    image_topic: /camera/image_raw
+    timing_topic: /camera/frame_timing
+    # SensorSample topics; only the stream `reference` is used.
+    inputs: ["/direct_imu/samples"]
+    # The IMU's accelerometer stream, "<source>:<node>:<report>": the direct
+    # BNO085's (report 0x01). Launch arguments `inputs` and `reference`
+    # (camera_tap_calib.launch.py).
+    reference: direct_imu:0:1
+    # Subscription reliability for `inputs`. The bridges publish reliably;
+    # false (best effort) also hears best-effort publishers. Launch argument
+    # `inputs_reliable`.
+    inputs_reliable: true
+    # Per tap "camera:<frame_id> (tap)" and the median of the last median_n
+    # valid taps as "camera:<frame_id>"; reference = the IMU's stream.
+    alignment_topic: /camera/alignment
+    # A tap is |a| this far (m/s^2) from its running median.
+    threshold: 2.0
+    # The camera saw the tap when a band's frame-to-frame change stands this
+    # many robust sigmas above its own recent level.
+    z_threshold: 6.0
+    # Horizontal bands per frame: each gives one sample of the image's
+    # motion at its centre row's instant (rolling shutter).
+    bands: 32
+    # Every frame is decoded, at 1/reduce of the rows and columns.
+    reduce: 4
+    # The camera's onset is looked for this far either side of the IMU's.
+    max_lag_ms: 100.0
+    # Taps in the published median, and valid taps before it is valid.
+    median_n: 10
+    median_min: 5
+    # The frames' readout span when FrameTiming carries none (the camera
+    # node's readout_us is 0), us; 0 = 0.9 x the frame period, with a
+    # warning.
+    readout_us: 0.0
+    # One row per tap to this CSV; "" = none. Launch argument `csv_path`.
+    # The last two columns are exposure_us (the median of the last 90
+    # FrameTimings; empty when unknown) and exposure_known (1/0). A write
+    # that fails (a full disk, removed media) is logged once and ends the
+    # file, not the node. In the Pi's container give a path in the checkout
+    # (/ws/bear_ptp_ros/...), as for camera_led_calib.
+    csv_path: ""

@@ -7,9 +7,11 @@
 #
 # Runs in the pixi environment on the PC (`pixi run test`) and in the
 # Raspberry Pi's container (`docker compose run --rm bear_ptp test`), whose
-# python is 3.10 and has bear_ptp_host on PYTHONPATH. The end-to-end test's
-# timing limits were set on a desktop CPU; on a Pi 4 run it, but trust the
-# PC's result.
+# python is 3.10 and has bear_ptp_host on PYTHONPATH. Some timing limits were
+# set on a faster machine: the end-to-end test's (desktop CPU), and
+# bear_ptp_camera's test_synth render-speed test (100 ms still, 250 ms
+# moving for a 640x480 frame; ~50x an M4's time, a projected ~5x a Pi 4's).
+# On a Pi 4 run them, but trust the PC's result.
 #
 # pytest is run directly rather than through `colcon test`: on macOS colcon
 # captures each package's environment through /bin/sh, which System

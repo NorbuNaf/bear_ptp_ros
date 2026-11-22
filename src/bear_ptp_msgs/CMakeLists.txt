@@ -9,6 +9,7 @@ find_package(builtin_interfaces REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/SensorSample.msg"
   "msg/AlignmentEstimate.msg"
+  "msg/FrameTiming.msg"
   DEPENDENCIES std_msgs builtin_interfaces
 )
 

@@ -11,10 +11,13 @@ FROM ros:humble-ros-base
 # python3-serial: the boards' USB links (bear_ptp_host). numpy: the
 # stitcher's lag estimates. pytest, launch-testing-ros, yaml: the tests.
 # python-is-python3: `python` as in the pixi environment. matplotlib is left
-# out: live_plot and overlay need a display and run on the PC.
+# out: live_plot and overlay need a display and run on the PC. python3-pil
+# (Pillow): JPEG decoding in the camera's calibration tools and its tests;
+# the camera node passes MJPEG through and runs without it.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-serial \
         python3-numpy \
+        python3-pil \
         python3-pytest \
         python3-yaml \
         python-is-python3 \

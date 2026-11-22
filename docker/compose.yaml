@@ -6,11 +6,17 @@
 #   docker compose run --rm bear_ptp build  # colcon build of the workspace
 #   docker compose up                       # direct_imu.launch.py
 #   docker compose exec bear_ptp bash       # a ROS shell next to it
+#   docker compose --profile camera up      # ... with the UVC camera too
 #
 # Expects Bear_PTP/ and bear_ptp_ros/ side by side (BEAR_PTP_DIR moves it).
 # The stamps are on the Pi's own clock (chrony on the Pi's OS; the container
-# does not set it), or with MESH_CLOCK_PORT on the mesh's, through a mesh
-# child on the Pi's USB. See README.md, "Raspberry Pi 4 (Docker)".
+# does not set it), or with MESH_CLOCK_PORT the direct IMU's on the mesh's,
+# through a mesh child on the Pi's USB. The camera's are always on the Pi's
+# system clock, so with the camera leave MESH_CLOCK_PORT empty and put that
+# clock on the mesh with bear-mesh-time.service. Files written in a
+# `docker compose run --rm` container outside the checkout (/ws/bear_ptp_ros)
+# go with it: give a CSV a path in there. See README.md, "Raspberry Pi 4
+# (Docker)", and for the camera "Camera (UVC) on the same clock".
 name: bear_ptp_ros
 services:
   bear_ptp:
@@ -50,6 +56,12 @@ services:
       - /dev:/dev
     device_cgroup_rules:
       - "c 166:* rmw"   # USB CDC-ACM serial (/dev/ttyACM*)
+      - "c 81:* rmw"    # video4linux (/dev/video*): the UVC camera
+      # GPIO chips (/dev/gpiochip*): led_sync's LED for the camera's delay
+      # calibration. Their major number is given out at boot, 254 on a
+      # usual Pi 4; check it: `ls -l /dev/gpiochip0` prints "254, 0". With a
+      # wrong one, opening the chip fails with "Operation not permitted".
+      - "c 254:* rmw"
     environment:
       ROS_DOMAIN_ID: ${ROS_DOMAIN_ID:-0}
       DDS_THIS_IP: ${DDS_THIS_IP:-}
@@ -61,6 +73,29 @@ services:
     # same for mesh_clock_port:=, whose default ("") is no mesh clock. $$
     # hands the expansion to the container's bash rather than to compose.
     command: ["bash", "-c", "exec ros2 launch bear_ptp_bringup direct_imu.launch.py $${DIRECT_PORT:+port:=$$DIRECT_PORT} $${MESH_CLOCK_PORT:+mesh_clock_port:=$$MESH_CLOCK_PORT}"]
+
+  # The UVC camera (camera.launch.py) in a container of its own, with
+  # everything above: the image, the workspace volumes, /dev and its
+  # device rules, the network and the stop signal. Only under the "camera"
+  # profile: `docker compose up` starts the direct IMU alone, `docker
+  # compose --profile camera up` both, `docker compose up camera` the
+  # camera alone. Build the workspace first (`docker compose run --rm
+  # bear_ptp build`): two containers started on an unbuilt workspace would
+  # both build it into the same volumes. It inherits MESH_CLOCK_PORT but has
+  # no use for it: the camera stamps on the Pi's system clock, which only
+  # bear-mesh-time.service puts on the mesh. With MESH_CLOCK_PORT set the
+  # direct IMU is on the mesh's clock and the camera ~1 ms or more from it
+  # over Wi-Fi; leave it empty here.
+  camera:
+    extends:
+      service: bear_ptp
+    profiles: ["camera"]
+    environment:
+      CAMERA_DEVICE: ${CAMERA_DEVICE:-}
+    # device:= only when CAMERA_DEVICE is set, as for DIRECT_PORT above; the
+    # launch file's default ("") opens the first capture device offering
+    # camera.yaml's pixel_format (MJPG).
+    command: ["bash", "-c", "exec ros2 launch bear_ptp_bringup camera.launch.py $${CAMERA_DEVICE:+device:=$$CAMERA_DEVICE}"]
 
 volumes:
   build:

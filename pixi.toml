@@ -31,6 +31,9 @@ numpy = "*"
 # collecting a test. pytest 8 still accepts it (Ubuntu 22.04 ships 6.2).
 pytest = ">=7,<9"
 empy = "3.3.4.*"
+# Also brings Pillow, which bear_ptp_camera needs (JPEG decoding in the
+# camera's calibration tools and tests; the Pi's image installs python3-pil).
+# Not listed on its own, so the lock file stays as it is.
 matplotlib-base = "*"
 
 [activation.env]
