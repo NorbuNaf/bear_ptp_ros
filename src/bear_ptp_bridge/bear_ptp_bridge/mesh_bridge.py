@@ -20,7 +20,10 @@ the raw words and the announced scale/unit ride along.
 /diagnostics at 1 Hz: the master's state, session, epoch, seeds and their
 round trip, delta_us, step_us and data counters; per node the frame rate,
 lost count, sequence gaps, latency floor (smallest received - stamp in the
-last second) and how many stamps went backwards.
+last second) and how many stamps went backwards. A node WARNs when a window
+passes without a frame, unless every stream it has sent or announced was
+announced self-paced (period_us 0, such as the touch edges of GP27, report
+0x83).
 """
 
 import sys
@@ -218,18 +221,28 @@ class MeshBridge(BridgeNode):
             ("clock", info.get("clock")),
         ]
         levels = [OK]
+        paced = []                    # per report: announced self-paced (period_us 0)
         for (n, report), per_report in sorted(self.streams.items()):
             if n != node:
                 continue
             rolled = per_report.roll(now_mono_us)
             stream = self.catalog.describe(node, report)
+            paced.append(bool(stream.announced and not stream.period_us))
             prefix = "report_0x%02x" % report
             values += [(prefix + "_label", stream.label),
                        (prefix + "_rate_hz", "%.1f" % rolled["rate_hz"]),
                        (prefix + "_latency_floor_us", rolled["latency_floor_us"]),
                        (prefix + "_backwards_stamps", rolled["backwards_stamps"]),
                        (prefix + "_announced", stream.announced)]
-        if window["window_samples"] == 0:
+        # A stream announced with a period but never heard (an IMU that has
+        # not come up) is not self-paced either: its silence is a fault.
+        paced += [not stream.period_us for (n, _), stream in self.catalog.streams.items()
+                  if n == node]
+        if window["window_samples"] == 0 and paced and all(paced):
+            # Every stream of the node is self-paced (a node with only the
+            # touch sensor of GP27, report 0x83): silence is normal there.
+            message = "self-paced streams only: no frames in the last window"
+        elif window["window_samples"] == 0:
             levels.append(WARN)
             message = "no frames in the last window"
         else:

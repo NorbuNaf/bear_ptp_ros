@@ -195,7 +195,7 @@ def test_structure_sizes_and_offsets_match_the_kernel_header():
     assert sizes == {"gpiochip_info": 68, "gpio_v2_line_values": 16,
                      "gpio_v2_line_attribute": 16, "gpio_v2_line_config_attribute": 24,
                      "gpio_v2_line_config": 272, "gpio_v2_line_request": 592,
-                     "gpio_v2_line_info": 256}
+                     "gpio_v2_line_info": 256, "gpio_v2_line_event": 48}
     r = gpio.gpio_v2_line_request
     assert (r.offsets.offset, r.consumer.offset, r.config.offset, r.num_lines.offset,
             r.event_buffer_size.offset, r.padding.offset, r.fd.offset) == \
@@ -638,3 +638,330 @@ def test_make_gpio_picks_the_fake_only_for_fake():
     real = make_gpio("", 17, syscalls=FakeKernel())
     assert isinstance(real, GpioOutput) and not isinstance(real, FakeGpioOutput)
     assert make_gpio("/dev/gpiochip0", 5, True, "x").active_low is True
+
+
+# -- one input line, its edges stamped by the kernel -------------------------------------------
+
+from bear_ptp_camera.gpio import (Edge, FakeGpioEdgeInput, GpioEdgeInput,  # noqa: E402
+                                  input_request, make_edge_input, parse_events)
+
+GET_VALUES = 0xC010B40E
+INPUT_FLAGS = 0x4 | 0x10 | 0x20 | 0x800          # INPUT | EDGE_RISING | EDGE_FALLING | REALTIME
+BIAS_BITS = {"pull_down": 0x200, "pull_up": 0x100, "disabled": 0x400, "as_is": 0}
+
+
+def input_request_image(line, bias="pull_down", debounce_us=0, active_low=False,
+                        event_buffer=256, consumer=b"bear_ptp_edges"):
+    """struct gpio_v2_line_request for one edge input, packed by hand (see
+    request_image): the debounce attribute is {id 3, padding, u64 whose low
+    32 bits are debounce_period_us, mask bit 0}."""
+    flags = INPUT_FLAGS | BIAS_BITS[bias] | (0x2 if active_low else 0)
+    if debounce_us:
+        attrs, num_attrs = [3, 0, debounce_us, 1] + [0, 0, 0, 0] * 9, 1
+    else:
+        attrs, num_attrs = [0, 0, 0, 0] * 10, 0
+    image = struct.pack("<64I32sQI5I" + "IIQQ" * 10 + "II5Ii",
+                        *([line] + [0] * 63), consumer, flags, num_attrs, *([0] * 5), *attrs,
+                        1, event_buffer, *([0] * 5), 0)
+    assert len(image) == 592
+    return image
+
+
+def event_bytes(timestamp_ns, rising, line_seqno, seqno=None, offset=27):
+    """struct gpio_v2_line_event packed by hand: timestamp_ns u64 @0, id u32
+    @8 (1 rising, 2 falling), offset @12, seqno @16, line_seqno @20,
+    padding[6] @24."""
+    return struct.pack("<QIIII6I", timestamp_ns, 1 if rising else 2, offset,
+                       line_seqno if seqno is None else seqno, line_seqno, *([0] * 6))
+
+
+class EdgeKernel(FakeKernel):
+    """FakeKernel with what an input line adds: events queued on the line
+    fd (queue_event), poll (wait_readable) and read, GET_VALUES."""
+
+    def __init__(self, chips=None):
+        super().__init__(chips)
+        self.events = {}          # line fd -> bytearray of queued events
+        self.waits = []           # (fd, timeout_s) per wait_readable
+        self.read_sizes = []
+        self.read_error = None
+        self.values = {}          # line fd -> logical level GET_VALUES reports
+
+    def ioctl(self, fd, request, arg):
+        if request == GET_VALUES and fd in self.fds and request not in self.fail:
+            self.log.append(request)
+            assert self.fds[fd][0] == "line" and type(arg) is bytearray and len(arg) == 16
+            bits, mask = struct.unpack("<QQ", bytes(arg))
+            assert mask == 1
+            poke(arg, 0, struct.pack("<Q", int(self.values.get(fd, 0))))
+            return 0
+        return super().ioctl(fd, request, arg)
+
+    def queue_event(self, fd, data):
+        self.events.setdefault(fd, bytearray()).extend(data)
+
+    def wait_readable(self, fd, timeout_s):
+        assert fd in self.fds
+        self.waits.append((fd, timeout_s))
+        return bool(self.events.get(fd)) or self.read_error is not None
+
+    def read(self, fd, size):
+        assert fd in self.fds and self.fds[fd][0] == "line"
+        self.read_sizes.append(size)
+        if self.read_error is not None:
+            raise self.read_error
+        queued = self.events.get(fd, bytearray())
+        n = min(len(queued), size // 48 * 48)
+        data, self.events[fd] = bytes(queued[:n]), queued[n:]
+        return data
+
+
+PI4_27 = {"/dev/gpiochip0": chip("pinctrl-bcm2711", 58, "gpiochip0", {27: "GPIO27"})}
+
+
+def test_line_event_structure_matches_the_kernel_header():
+    e = gpio.gpio_v2_line_event
+    assert ctypes.sizeof(e) == 48 == gpio.EVENT_SIZE
+    assert (e.timestamp_ns.offset, e.id.offset, e.offset.offset, e.seqno.offset,
+            e.line_seqno.offset, e.padding.offset) == (0, 8, 12, 16, 20, 24)
+    assert gpio.EXPECTED_SIZES["gpio_v2_line_event"] == 48
+    assert (gpio.GPIO_V2_LINE_EVENT_RISING_EDGE, gpio.GPIO_V2_LINE_EVENT_FALLING_EDGE) == (1, 2)
+    assert (gpio.GPIO_V2_LINE_FLAG_EDGE_RISING, gpio.GPIO_V2_LINE_FLAG_EDGE_FALLING,
+            gpio.GPIO_V2_LINE_FLAG_BIAS_PULL_UP, gpio.GPIO_V2_LINE_FLAG_BIAS_PULL_DOWN,
+            gpio.GPIO_V2_LINE_FLAG_BIAS_DISABLED) == (0x10, 0x20, 0x100, 0x200, 0x400)
+    assert gpio.EVENT_BUFFER_MAX == 1024
+    # ctypes reads the hand-packed bytes back field by field.
+    event = e.from_buffer_copy(event_bytes(1_794_000_000_123_456_789, False, 7, 9))
+    assert (event.timestamp_ns, event.id, event.offset, event.seqno, event.line_seqno) == \
+        (1_794_000_000_123_456_789, 2, 27, 9, 7)
+    assert gpio.layout_problems() == []
+
+
+def test_an_event_layout_mismatch_refuses_to_open_the_input(monkeypatch):
+    monkeypatch.setitem(gpio.EXPECTED_SIZES, "gpio_v2_line_event", 40)
+    kernel = EdgeKernel(PI4_27)
+    with pytest.raises(GpioError) as raised:
+        GpioEdgeInput("/dev/gpiochip0", 27, syscalls=kernel).open()
+    assert raised.value.errno == errno.EINVAL and "gpio_v2_line_event" in str(raised.value)
+    assert kernel.log == [] and kernel.fds == {}
+
+
+@pytest.mark.parametrize("line,bias,debounce_us,active_low,event_buffer", [
+    (27, "pull_down", 0, False, 256), (27, "pull_up", 0, True, 64),
+    (4, "disabled", 5000, False, 0), (27, "as_is", 1, True, 1024),
+    (57, "pull_down", 100_000, True, 16)])
+def test_input_request_is_byte_exact(line, bias, debounce_us, active_low, event_buffer):
+    request = input_request(line, bias, debounce_us, active_low, event_buffer)
+    assert bytes(request) == input_request_image(line, bias, debounce_us, active_low,
+                                                 event_buffer)
+
+
+def test_input_request_flags_by_choice():
+    def flags(**kw):
+        return struct.unpack_from("<Q", bytes(input_request(27, **kw)), 288)[0]
+    assert flags() == 0x4 | 0x10 | 0x20 | 0x800 | 0x200
+    assert flags(bias="pull_up") & 0x700 == 0x100
+    assert flags(bias="disabled") & 0x700 == 0x400
+    assert flags(bias="as_is") & 0x700 == 0
+    assert flags(active_low=True) & 0x2 and not flags() & 0x2
+    # No output, no open drain/source, never the HTE clock.
+    assert not flags(active_low=True, bias="pull_up") & (0x8 | 0x40 | 0x80 | 0x1000)
+    raw = bytes(input_request(27))
+    assert struct.unpack_from("<I", raw, 296)[0] == 0          # no attribute without debounce
+    raw = bytes(input_request(27, debounce_us=2500))
+    assert struct.unpack_from("<IIQQ", raw, 320) == (3, 0, 2500, 1)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"bias": "pulldown"}, {"bias": ""}, {"debounce_us": -1}, {"debounce_us": 1.5},
+    {"debounce_us": 1 << 32}, {"event_buffer": -1}, {"event_buffer": 1025},
+    {"event_buffer": 2.0}])
+def test_bad_input_request_choices_are_a_value_error(kwargs):
+    with pytest.raises(ValueError):
+        input_request(27, **kwargs)
+    with pytest.raises(ValueError):
+        FakeGpioEdgeInput("fake", 27).open(**kwargs)
+
+
+def test_parse_events_reads_several_in_order():
+    data = (event_bytes(1_000_000_000_000_000_001, True, 1)
+            + event_bytes(1_000_000_000_250_000_002, False, 2)
+            + event_bytes(1_000_000_001_000_000_003, True, 5))
+    assert parse_events(data) == [
+        Edge(1_000_000_000_000_000_001, True, 1, 1),
+        Edge(1_000_000_000_250_000_002, False, 2, 2),
+        Edge(1_000_000_001_000_000_003, True, 5, 5)]
+    assert parse_events(b"") == []
+    with pytest.raises(GpioError):
+        parse_events(data[:-1])                       # not whole events
+    with pytest.raises(GpioError):
+        parse_events(struct.pack("<QIIII6I", 1, 3, 27, 1, 1, *([0] * 6)))   # id 3
+
+
+def test_edge_input_opens_reads_and_releases():
+    kernel = EdgeKernel(PI4_27)
+    kernel.expect = input_request_image(27)
+    edges = GpioEdgeInput("/dev/gpiochip0", 27, syscalls=kernel)
+    info = edges.open()
+    assert info == {"path": "/dev/gpiochip0", "name": "gpiochip0", "label": "pinctrl-bcm2711",
+                    "lines": 58, "line": 27, "line_name": "GPIO27",
+                    "consumer": "bear_ptp_edges", "active_low": False, "bias": "pull_down",
+                    "debounce_us": 0, "event_buffer": 256}
+    assert kernel.log == [CHIPINFO, LINEINFO, GET_LINE]
+    fd = edges.fileno()
+    assert list(kernel.fds) == [fd] and kernel.table["/dev/gpiochip0"]["used"] == {
+        27: "bear_ptp_edges"}
+    # Nothing queued: [] after the wait, no read.
+    assert edges.read_events(0.1) == []
+    assert kernel.waits == [(fd, 0.1)] and kernel.read_sizes == []
+    kernel.queue_event(fd, event_bytes(5_000_000_000_000, True, 1)
+                       + event_bytes(5_000_300_000_000, False, 2))
+    assert edges.read_events(0.1) == [Edge(5_000_000_000_000, True, 1, 1),
+                                      Edge(5_000_300_000_000, False, 2, 2)]
+    assert kernel.read_sizes == [48 * gpio.READ_EVENTS]
+    kernel.values[fd] = 1
+    assert edges.value() is True
+    kernel.values[fd] = 0
+    assert edges.value() is False
+    edges.close()
+    assert kernel.fds == {} and kernel.table["/dev/gpiochip0"]["used"] == {}
+    assert not edges.opened and edges.fileno() is None
+    edges.close()                                      # twice: nothing to do
+    for call in (lambda: edges.read_events(0.1), edges.value):
+        with pytest.raises(GpioError) as raised:
+            call()
+        assert raised.value.errno == errno.EBADF
+
+
+def test_edge_input_with_debounce_active_low_and_pull_up():
+    kernel = EdgeKernel(PI4_27)
+    kernel.expect = input_request_image(27, "pull_up", 3000, True, 64)
+    with GpioEdgeInput("/dev/gpiochip0", 27, active_low=True, syscalls=kernel) as edges:
+        info = edges.open(bias="pull_up", debounce_us=3000, event_buffer=64)
+        assert (info["active_low"], info["bias"], info["debounce_us"], info["event_buffer"]) == \
+            (True, "pull_up", 3000, 64)
+    assert kernel.fds == {}
+
+
+def test_an_input_line_held_by_led_sync_says_so():
+    chips = {"/dev/gpiochip0": chip("pinctrl-bcm2711", 58, "gpiochip0", {27: "GPIO27"},
+                                    used={27: "bear_ptp_led"})}
+    kernel = EdgeKernel(chips)
+    with pytest.raises(GpioError) as raised:
+        GpioEdgeInput("/dev/gpiochip0", 27, syscalls=kernel).open()
+    text = str(raised.value)
+    assert raised.value.errno == errno.EBUSY
+    assert "GPIO27" in text and "'bear_ptp_led'" in text and "led_sync" in text
+    assert kernel.fds == {}
+    # Another gpio_edges on it.
+    kernel = EdgeKernel({"/dev/gpiochip0": chip("pinctrl-bcm2711", 58, used={27: "bear_ptp_edges"})})
+    with pytest.raises(GpioError, match="another gpio_edges"):
+        GpioEdgeInput("/dev/gpiochip0", 27, syscalls=kernel).open()
+
+
+def test_a_refused_input_request_names_the_kernel_version_it_needs():
+    kernel = EdgeKernel(PI4_27)
+    kernel.fail[GET_LINE] = OSError(errno.EINVAL, "Invalid argument")
+    with pytest.raises(GpioError) as raised:
+        GpioEdgeInput("/dev/gpiochip0", 27, syscalls=kernel).open()
+    assert raised.value.errno == errno.EINVAL
+    assert "as an edge input" in str(raised.value) and "5.11" in str(raised.value)
+    assert kernel.fds == {}
+
+
+def test_input_open_errors_are_those_of_the_output():
+    with pytest.raises(GpioError, match="0..57"):
+        GpioEdgeInput("/dev/gpiochip0", 58, syscalls=EdgeKernel(PI4_27)).open()
+    with pytest.raises(GpioError, match="gpiochip7"):
+        GpioEdgeInput("/dev/gpiochip7", 27, syscalls=EdgeKernel(PI4_27)).open()
+    denied = {"/dev/gpiochip0": chip("pinctrl-bcm2711", 58, open_error=PermissionError(
+        errno.EPERM, "Operation not permitted", "/dev/gpiochip0"))}
+    with pytest.raises(PermissionError, match="device_cgroup_rules"):
+        GpioEdgeInput("", 27, syscalls=EdgeKernel(denied)).open()
+    edges = GpioEdgeInput("", 27, syscalls=EdgeKernel(PI4))
+    assert edges.open()["path"] == "/dev/gpiochip0"    # the header chip, by label
+    with pytest.raises(GpioError) as raised:
+        edges.open()
+    assert raised.value.errno == errno.EBUSY
+    edges.close()
+    for line in (-1, "27", True, None):
+        with pytest.raises(ValueError):
+            GpioEdgeInput("/dev/gpiochip0", line)
+        with pytest.raises(ValueError):
+            FakeGpioEdgeInput("fake", line)
+
+
+def test_a_failed_read_is_a_gpio_error():
+    kernel = EdgeKernel(PI4_27)
+    edges = GpioEdgeInput("/dev/gpiochip0", 27, syscalls=kernel)
+    edges.open()
+    kernel.read_error = OSError(errno.EIO, "Input/output error")
+    with pytest.raises(GpioError) as raised:
+        edges.read_events(0.1)
+    assert raised.value.errno == errno.EIO and "line 27" in str(raised.value)
+    kernel.fail[GET_VALUES] = OSError(errno.EIO, "Input/output error")
+    with pytest.raises(GpioError):
+        edges.value()
+    edges.close()
+    assert kernel.fds == {}
+
+
+def test_real_syscalls_poll_and_read_a_pipe_of_events():
+    # A pipe stands in for the line fd: poll says readable once bytes are
+    # there, and read returns whole events.
+    syscalls = Syscalls()
+    r, w = os.pipe()
+    try:
+        assert syscalls.wait_readable(r, 0.01) is False
+        os.write(w, event_bytes(7_000_000_000_000, True, 1) + event_bytes(7_000_000_500_000,
+                                                                           False, 2))
+        assert syscalls.wait_readable(r, 1.0) is True
+        assert parse_events(syscalls.read(r, 48 * gpio.READ_EVENTS)) == [
+            Edge(7_000_000_000_000, True, 1, 1), Edge(7_000_000_500_000, False, 2, 2)]
+    finally:
+        os.close(r)
+        os.close(w)
+
+
+# -- the fake input -------------------------------------------------------------------------------
+
+def test_fake_edge_input_feeds_reads_and_closes():
+    import threading
+    import time
+
+    fake = FakeGpioEdgeInput("fake", 27, clock_ns=lambda: 1_000)
+    with pytest.raises(GpioError):
+        fake.read_events(0.01)
+    info = fake.open(debounce_us=0)
+    assert info["path"] == "fake" and info["line_name"] == "FAKE27" and fake.value() is False
+    started = time.monotonic()
+    assert fake.read_events(0.05) == [] and time.monotonic() - started >= 0.04
+    fake.feed(True)
+    fake.feed(False, timestamp_ns=2_000)
+    fake.feed(True, timestamp_ns=3_000, line_seqno=5)     # a gap: 3 and 4 dropped
+    assert fake.read_events(0.1) == [Edge(1_000, True, 1, 1), Edge(2_000, False, 2, 2),
+                                     Edge(3_000, True, 5, 5)]
+    assert fake.value() is True
+    fake.fail(GpioError(errno.EIO, "Input/output error"))
+    with pytest.raises(GpioError):
+        fake.read_events(0.1)
+    # close() wakes a reader waiting on it.
+    result = []
+    reader = threading.Thread(target=lambda: result.append(fake.read_events(5.0)))
+    reader.start()
+    time.sleep(0.05)
+    fake.close()
+    reader.join(2.0)
+    assert not reader.is_alive() and result == [[]] and fake.closed
+    fake.close()
+    with pytest.raises(GpioError):
+        fake.value()
+    with pytest.raises(GpioError):
+        FakeGpioEdgeInput("fake", 64).open()
+
+
+def test_make_edge_input_picks_the_fake_only_for_fake():
+    assert isinstance(make_edge_input("fake", 27), FakeGpioEdgeInput)
+    real = make_edge_input("", 27, syscalls=EdgeKernel())
+    assert isinstance(real, GpioEdgeInput) and real.consumer == "bear_ptp_edges"
+    assert make_edge_input("/dev/gpiochip0", 5, True).active_low is True

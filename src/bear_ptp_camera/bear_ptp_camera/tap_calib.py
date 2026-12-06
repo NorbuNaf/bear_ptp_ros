@@ -169,9 +169,12 @@ from sensor_msgs.msg import CompressedImage  # noqa: E402
 from bear_ptp_msgs.msg import AlignmentEstimate, FrameTiming, SensorSample  # noqa: E402
 
 from . import jpeg  # noqa: E402
-from .common import (DIAGNOSTICS_PERIOD_S, OK, WARN, declare_bool, declare_number,  # noqa: E402
-                     declare_string, qos, refuse_sim_time, run, set_stamp, status,
-                     string_list, system_clock)
+# The clock helpers live in common (camera_led_calib uses them too); they
+# are imported here by name, so tap_calib.clock_kind and the rest still work.
+from .common import (CLOCK_KIND_NAMES, DIAGNOSTICS_PERIOD_S, HOST_CLOCKS,  # noqa: E402,F401
+                     MESH_CLOCKS, OK, WARN, clock_kind, clocks_certainly_differ, clocks_differ,
+                     declare_bool, declare_number, declare_string, qos, refuse_sim_time, run,
+                     set_stamp, status, stream_id, string_list, system_clock)
 from .led_analysis import FIT_RESTARTED, FIT_SETTLED, FitWatch  # noqa: E402
 from .tap_analysis import BandMotion, TapAligner, max_onset_span_us  # noqa: E402
 from .timing import time_fields_to_us  # noqa: E402
@@ -243,54 +246,9 @@ WITHDRAW_MARGIN_US = 500_000
 WITHDRAWN_REASON = ("the camera's frame fit restarted soon after the tap, and the frames just "
                     "before a restart can be off without being provisional")
 
-# SensorSample.CLOCK_* by the clock a stamp is on: the mesh's (a mesh child,
-# or a direct device mapped through a mesh child of its own), or the
-# realtime clock of the host that owns the device (the camera's, always).
-MESH_CLOCKS = (SensorSample.CLOCK_MESH_SYNCED, SensorSample.CLOCK_MESH_CONVERGED,
-               SensorSample.CLOCK_MESH_FIT)
-HOST_CLOCKS = (SensorSample.CLOCK_HOST_FIT, SensorSample.CLOCK_HOST)
-
 CSV_FIELDS = ("event_utc", "event_us", "size_mps2", "imu_onset_us", "camera_onset_us", "lag_us",
               "valid", "reason", "camera_z", "span_us", "imu_samples", "camera_samples",
               "delay_us", "readout_us", "readout_source", "exposure_us", "exposure_known")
-
-
-def stream_id(source, node, report):
-    """The stitcher's stream id: "<source>:<node>:<report>"."""
-    return "%s:%d:%d" % (source, int(node), int(report))
-
-
-def clock_kind(clock):
-    """"mesh" or "host" for a SensorSample.CLOCK_* value (the clock its
-    stamps are on), None for CLOCK_UNKNOWN, anything else, or None."""
-    if clock in MESH_CLOCKS:
-        return "mesh"
-    if clock in HOST_CLOCKS:
-        return "host"
-    return None
-
-
-def clocks_differ(imu_clock, camera_clock):
-    """Whether the IMU's stamps (SensorSample.clock) and the camera's
-    (FrameTiming.clock) are on different kinds of clock: one on the mesh's,
-    the other on a host's realtime clock, which agree only as well as that
-    host follows the mesh. Unknown (None, CLOCK_UNKNOWN) is not different.
-    Two host clocks are taken as one: on one host they are, and on two the
-    README's caveat about the hosts' offset applies."""
-    imu, camera = clock_kind(imu_clock), clock_kind(camera_clock)
-    return imu is not None and camera is not None and imu != camera
-
-
-def clocks_certainly_differ(imu_clock, camera_clock):
-    """Whether the IMU's stamps are on another clock than the camera's for
-    certain: the IMU on CLOCK_MESH_FIT (direct_imu's mesh_clock_port, a mesh
-    child of the IMU node's own, which leaves the system clock alone and
-    cannot share the child's port with bear-mesh-time.service), the camera
-    on a host's realtime clock (FrameTiming.clock is CLOCK_HOST). A mesh
-    child IMU (CLOCK_MESH_SYNCED, _CONVERGED) against the camera is not: the
-    camera host's clock is on the mesh too when bear-mesh-time.service runs
-    there, which nothing in the messages tells."""
-    return imu_clock == SensorSample.CLOCK_MESH_FIT and clock_kind(camera_clock) == "host"
 
 
 def utc_text(us):
@@ -1199,7 +1157,7 @@ class TapCalib(Node):
         """"the IMU is stamped on clock I (kind), the camera on clock C
         (kind)" for the last clocks heard. (Call under self.lock, with both
         clocks of a known kind.)"""
-        names = {"mesh": "the mesh's", "host": "its host's realtime clock"}
+        names = CLOCK_KIND_NAMES
         return "the IMU is stamped on clock %d (%s), the camera on clock %d (%s)" % (
             self.imu_clock, names[clock_kind(self.imu_clock)], self.camera_clock,
             names[clock_kind(self.camera_clock)])

@@ -67,17 +67,46 @@ Frames FrameTiming marks provisional (their stamp may be a period off) are
 shown but left out of the motion trace; frames before the camera's fit
 settled (~2.5 min after it starts) are marked in the title, and a bump
 among them is flagged in the table.
+
+Edges (--edges, default auto): a digital line filmed by the camera and
+stamped on the IMUs' clock, Bear_PTP's touch input (report 0x83 on GP27,
+from a mesh node or the direct IMU: values [level, edge counter]) driving
+an LED in view. Every recorded stream with report 131 is read (auto), or
+the stream(s) named, e.g. --edges bear_ptp:2:131, or camera_led_sync's Pi
+GPIO edges with --edges led_sync:0:0; --edges none reads none. gpio_edges'
+touch input on the camera host's GPIO27 (stream touch:0:27, values [level,
+edge counter], on the camera's own clock) counts as a touch input: auto
+reads it too, or --edges touch:0:27. For each
+edge the frame and row it falls on are worked out as for a bump's onset:
+the row whose mid-exposure is the edge, and the rows whose exposure spans
+it (lit for part of it: the LED's step shows across them); an edge in the
+blanking between two frames belongs to the next frame's first row, and
+then no row is lit partly at a short exposure. They go in a second table,
+printed and written to edges.csv, which also flags an edge counter that
+skipped (edges the Pico saw but could not send). In the window each edge is
+a green line on the time plot (solid: on, the LED lit; dotted: off), its
+row is drawn across the frame and the difference image when the frame on
+screen holds it, with the rows lit partly in the status text, and its
+frame is outlined green in the filmstrip. Keys E / Shift+E (or ] / [) and
+the edge buttons go to the next / previous edge. With edges but no
+accelerometer recorded the window opens all the same, on the first edge,
+with no bumps: what an LED-only check needs. The camera's frames against
+the touch edges then show the error of the camera's delay_us plus any
+offset between its host's clock and the mesh, end to end (camera_led_calib
+measures the same thing as a number, given the same edges).
 """
 
 import argparse
 import csv
 import datetime as dt
-import io
 import math
 import os
 import sys
 
 import numpy as np
+
+from bear_ptp_timeline.csvlog import (EDGE_REPORT, GPIO_EDGES_SOURCE, is_edge_stream,
+                                      split_stream_id, stream_id)
 
 from .tap_analysis import (MAD_TO_SIGMA, MAX_RISE_US, BandMotion, TapAligner, _deviation,
                            max_onset_span_us)
@@ -154,18 +183,39 @@ def _messages(path, topics):
         yield topic, deserialize_message(data, wanted[topic])
 
 
-def read_bags(paths, out_dir, image_topic="/camera/image_raw/compressed",
-              timing_topic="/camera/frame_timing", log=print):
-    """Frames (sorted, their JPEGs in out_dir/frames) and accelerometer
-    streams {stream id: (t_us int64 array, |a| array)} from the bags."""
-    from bear_ptp_timeline.csvlog import stream_id
+def _report_of(sid):
+    return split_stream_id(sid)[2]
 
+
+def _is_touch_stream(sid):
+    """A touch input's edges, with an edge counter in values[1]: Bear_PTP's
+    (report 131, on the IMUs' clock) or gpio_edges' (source "touch", report
+    the Pi's GPIO line, on the camera host's clock). Not led_sync's."""
+    source, _, report = split_stream_id(sid)
+    return report is not None and (report == EDGE_REPORT or source == GPIO_EDGES_SOURCE)
+
+
+def read_bags(paths, out_dir, image_topic="/camera/image_raw/compressed",
+              timing_topic="/camera/frame_timing", log=print, with_edges=False,
+              edge_streams=()):
+    """Frames (sorted, their JPEGs in out_dir/frames) and accelerometer
+    streams {stream id: (t_us int64 array, |a| array)} from the bags.
+
+    with_edges: also the edge streams, as a third value {stream id: [edge,
+    ...]} in stamp order, each edge a dict: t_us, level (1 on, 0 off:
+    values[0] > 0.5), counter (the touch input's edge counter, values[1]
+    as uint16; None for a stream without one), status, clock
+    (SensorSample.CLOCK_*), stream. Read: every
+    edge stream (csvlog.is_edge_stream: report 0x83, led_sync:0:0) and
+    those named in edge_streams."""
     frame_dir = os.path.join(out_dir, "frames")
     os.makedirs(frame_dir, exist_ok=True)
     frames = {}
     timings = {}
     accel = {}
+    edges = {}
     other = set()
+    edge_streams = set(edge_streams or ())
 
     def topics(name, kind):
         return name in (image_topic, timing_topic) or kind == SAMPLE_TYPE
@@ -189,6 +239,18 @@ def read_bags(paths, out_dir, image_topic="/camera/image_raw/compressed",
                 timings[stamp] = msg
             else:
                 sid = stream_id(msg.source, msg.node, msg.report)
+                if with_edges and len(msg.values) >= 1 and (
+                        sid in edge_streams or is_edge_stream(sid)):
+                    v = msg.values
+                    edges.setdefault(sid, []).append({
+                        "t_us": time_fields_to_us(msg.header.stamp.sec,
+                                                  msg.header.stamp.nanosec),
+                        "level": 1 if float(v[0]) > 0.5 else 0,
+                        # int16 on the wire; the Pico counts in uint16.
+                        "counter": (int(round(float(v[1]))) & 0xFFFF
+                                    if _is_touch_stream(sid) and len(v) >= 2 else None),
+                        "status": int(msg.status), "clock": int(msg.clock),
+                        "stream": sid})
                 if msg.unit != ACCEL_UNIT or len(msg.values) < 3:
                     other.add(sid)
                     continue
@@ -216,7 +278,23 @@ def read_bags(paths, out_dir, image_topic="/camera/image_raw/compressed",
         a = np.asarray(a, dtype=np.float64)
         order = np.argsort(t, kind="stable")
         streams[sid] = (t[order], a[order])
-    return out, streams
+    if not with_edges:
+        return out, streams
+    return out, streams, {sid: sorted(e, key=lambda x: x["t_us"]) for sid, e in edges.items()}
+
+
+def select_edges(edges, wanted="auto"):
+    """The edge streams to show: "auto" every touch input's (report 131,
+    or gpio_edges' source "touch"), "none" none, else the comma-separated
+    stream ids. (selected {id: edges}, the ids asked for that were not
+    recorded)."""
+    wanted = (wanted or "auto").strip()
+    if wanted == "none":
+        return {}, []
+    if wanted == "auto":
+        return {s: e for s, e in edges.items() if _is_touch_stream(s)}, []
+    ids = [w.strip() for w in wanted.split(",") if w.strip()]
+    return {s: edges[s] for s in ids if s in edges}, [s for s in ids if s not in edges]
 
 
 # -- analysis ---------------------------------------------------------------------------------
@@ -292,6 +370,86 @@ def locate(frames, starts, t_us):
     if i + 1 < len(frames):
         return i + 1, 0.0, "blanking"
     return None, None, "after the last frame"
+
+
+def lit_rows(f, t_us):
+    """(first, last) rows of frame f whose exposure spans the instant t_us
+    (so were lit for part of it by an LED switched then), clipped to the
+    frame; None when no row's is, or the readout or exposure is unknown.
+    Row r is exposed over its mid-exposure +- exposure_us / 2."""
+    if f.readout_us <= 0 or f.height < 2 or f.exposure_us <= 0:
+        return None
+    half = f.exposure_us / 2.0
+    lo, hi = f.row_at(t_us - half), f.row_at(t_us + half)
+    first = max(0, int(math.floor(lo)) + 1)
+    last = min(f.height - 1, int(math.ceil(hi)) - 1)
+    return (first, last) if first <= last else None
+
+
+def locate_edges(frames, edges):
+    """The edges of every stream ({stream id: [edge, ...]}, read_bags) in
+    stamp order, each with the frame and row it falls on (locate: the row
+    whose mid-exposure is the edge; the next frame's row 0, note
+    "blanking", between two frames), the rows lit partly (lit_frame,
+    lit: lit_rows of that frame, or of the frame before for an edge in the
+    blanking that its last rows' exposure still spans), and `lost`: edges
+    the counter skipped since the stream's previous one (the Pico saw them
+    but sent none: a glitch shorter than its interrupt latency, a full
+    queue; or the link lost them). n numbers them from 1."""
+    starts = np.array([f.first_row_us() for f in frames])
+    out = []
+    for sid in sorted(edges):
+        previous = None
+        for e in edges[sid]:
+            k, row, note = locate(frames, starts, e["t_us"])
+            lit_frame, lit = None, None
+            if k is not None:
+                lit = lit_rows(frames[k], e["t_us"])
+                lit_frame = k if lit is not None else None
+                if lit is None and note == "blanking" and k > 0:
+                    lit = lit_rows(frames[k - 1], e["t_us"])
+                    lit_frame = k - 1 if lit is not None else None
+            lost = 0
+            if e["counter"] is not None and previous is not None:
+                step = (e["counter"] - previous) & 0xFFFF
+                # A step back (by half the counter's range or more, mod
+                # 2^16) is a board that restarted counting, not lost edges.
+                lost = step - 1 if 0 < step < 0x8000 else 0
+            if e["counter"] is not None:
+                previous = e["counter"]
+            out.append(dict(e, frame=k, row=row, note=note, lit_frame=lit_frame, lit=lit,
+                            lost=lost))
+    out.sort(key=lambda e: e["t_us"])
+    for n, e in enumerate(out, 1):
+        e["n"] = n
+    return out
+
+
+def edge_kind(e):
+    return "touch edge" if _is_touch_stream(e["stream"]) else "LED edge"
+
+
+def edge_text(e, k, frames):
+    """What frame k shows of edge e, for the status line."""
+    what = "%s %d (%s)" % (edge_kind(e), e["n"], "on" if e["level"] else "off")
+    f = frames[k]
+    exposure = "exposure %.1f ms" % (f.exposure_us / 1000.0) if f.exposure_us > 0 \
+        else "exposure unknown"
+    if e["frame"] == k:
+        if e["note"] == "blanking":
+            text = "%s in the blanking before this frame, row 0 the first exposed after it" % what
+        else:
+            text = "%s at row %d" % (what, round(e["row"]))
+        if e["lit_frame"] == k:
+            text += ", rows %d..%d lit partly (%s)" % (e["lit"][0], e["lit"][1], exposure)
+        elif e["lit_frame"] is not None:
+            text += ", rows %d..%d of frame %d lit partly (%s)" % (
+                e["lit"][0], e["lit"][1], e["lit_frame"], exposure)
+        else:
+            text += ", no row exposed across it (%s)" % exposure
+        return text
+    return "%s in the blanking after this frame: rows %d..%d lit partly (%s)" % (
+        what, e["lit"][0], e["lit"][1], exposure)
 
 
 def first_motion_us(t_us, a, peak_us, size, max_back_us=MAX_RISE_US, quiet_us=20_000,
@@ -474,6 +632,63 @@ def write_csv(path, taps, frames):
                         int(bool(t["valid"])), t["note"]])
 
 
+def _lit_text(e):
+    if e["lit"] is None:
+        return "none" if e["frame"] is not None else "-"
+    return "%d..%d%s" % (e["lit"][0], e["lit"][1],
+                         "" if e["lit_frame"] == e["frame"] else " of %d" % e["lit_frame"])
+
+
+def _edge_note(e, frames):
+    notes = []
+    if e["lost"]:
+        notes.append("%d edge(s) lost before it (counter skipped)" % e["lost"])
+    if e["status"]:
+        notes.append("imprecise stamp (status %d)" % e["status"])
+    if e["frame"] is not None and not frames[e["frame"]].settled:
+        notes.append("camera's frame fit not settled yet")
+    return "; ".join(notes)
+
+
+def edge_report_lines(edges, frames):
+    """One line per edge: its instant, level, counter, the frame and row it
+    falls on, the rows lit partly."""
+    lines = ["%3s  %-15s  %-15s  %-5s  %7s  %-24s  %-14s  %s" % (
+        "#", "stream", "edge", "level", "counter", "frame at edge", "rows lit partly",
+        "note")]
+    for e in edges:
+        lines.append("%3d  %-15s  %-15s  %-5s  %7s  %-24s  %-14s  %s" % (
+            e["n"], e["stream"], clock_text(e["t_us"]) + "%03d" % (e["t_us"] % 1000),
+            "on" if e["level"] else "off", "-" if e["counter"] is None else e["counter"],
+            _row_text(e["frame"], e["row"], e["note"]), _lit_text(e), _edge_note(e, frames)))
+    inside = [e for e in edges if e["frame"] is not None]
+    lost = sum(e["lost"] for e in edges)
+    lines.append("%d edges, %d within the frames (%d in the blanking between two)%s" % (
+        len(edges), len(inside), sum(1 for e in inside if e["note"] == "blanking"),
+        "; %d edge(s) lost on the Pico (counter skipped)" % lost if lost else ""))
+    return lines
+
+
+def write_edges_csv(path, edges, frames):
+    fields = ["n", "stream", "t_us", "time", "level", "counter", "lost_before", "status",
+              "frame", "frame_file", "row", "note", "lit_frame", "lit_first_row",
+              "lit_last_row", "settled"]
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(fields)
+        for e in edges:
+            k = e["frame"]
+            w.writerow([e["n"], e["stream"], e["t_us"], clock_text(e["t_us"]), e["level"],
+                        "" if e["counter"] is None else e["counter"], e["lost"], e["status"],
+                        "" if k is None else k,
+                        "" if k is None else os.path.basename(frames[k].path),
+                        "" if e["row"] is None else "%.1f" % e["row"], e["note"],
+                        "" if e["lit_frame"] is None else e["lit_frame"],
+                        "" if e["lit"] is None else e["lit"][0],
+                        "" if e["lit"] is None else e["lit"][1],
+                        "" if k is None else int(frames[k].settled)])
+
+
 def baseline_removed(t_us, a, window_us=1_000_000):
     """|a| less a running baseline (the median of each window, interpolated):
     what a bump adds, for drawing. Cheap on long recordings."""
@@ -501,12 +716,16 @@ STRIP_CACHE = 600           # thumbnails kept decoded
 PLAY_INTERVAL_MS = 100
 NEAR_TAP_US = 1_000_000     # a bump this close to the frame on screen is "the" bump
 INFO_WIDTH = 170            # characters a line of the status text holds
-HELP = ("buttons or keys: <-/-> frame (shift: 10)   up/down or n/p: bump   space: play/pause   "
-        "f: whole recording   click the plot or a thumbnail: that frame")
+HELP = ("buttons or keys: <-/-> frame (shift: 10)   up/down or n/p: bump   e/E or ]/[: edge   "
+        "space: play/pause   f: whole recording   click the plot or a thumbnail: that frame")
+EDGE_COLOR = "#2ca02c"      # touch / LED edges: lines, rows and thumbnail outlines
+EDGE_STYLES = {1: "-", 0: ":"}   # on (LED lit), off
+# SensorSample.CLOCK_MESH_SYNCED, _CONVERGED, _MESH_FIT: stamps on the mesh's clock.
+MESH_CLOCKS = (1, 2, 4)
 
 
 class Review:
-    def __init__(self, plt, frames, streams, reference, taps, samples, reduce=REDUCE):
+    def __init__(self, plt, frames, streams, reference, taps, samples, reduce=REDUCE, edges=()):
         import matplotlib
         from matplotlib.widgets import Button, Slider
         from PIL import Image  # noqa: F401  (fails early without Pillow)
@@ -514,11 +733,13 @@ class Review:
         self.plt = plt
         self.frames = frames
         self.taps = taps
+        self.edges = list(edges)    # locate_edges
         self.reduce = reduce
         self.t0 = frames[0].stamp_us
         self.starts = np.array([f.first_row_us() for f in frames])
         self.k = 0
         self.tap_i = -1             # the bump last gone to with go_tap
+        self.edge_i = -1            # the edge last gone to with go_edge
         self.playing = False
         self._syncing = False
         self._thumbs = {}
@@ -564,20 +785,36 @@ class Review:
             self.ax_z.plot((cam[:, 0] - self.t0) / 1e6, np.clip(cam[:, 1], -5, 60), lw=0.8,
                            color="0.55", alpha=0.8, label="camera motion (z, by row band)")
         self.ax_t.set_xlabel("s from the first frame (%s)" % clock_text(self.t0))
-        self.ax_t.set_ylabel("|a| - baseline, m/s^2")
-        self.ax_z.set_ylabel("camera motion, z")
+        if streams:
+            self.ax_t.set_ylabel("|a| - baseline, m/s^2")
+        else:
+            self.ax_t.set_ylabel("edges (no accelerometer recorded)")
+            self.ax_t.set_yticks([])
+        if samples:
+            self.ax_z.set_ylabel("camera motion, z")
+        else:
+            self.ax_z.set_yticks([])
         for t in taps:
             self.ax_t.axvline((t["imu_onset_us"] - self.t0) / 1e6, color="c", ls="--", lw=1)
             if t["camera_onset_us"] is not None:
                 self.ax_t.axvline((t["camera_onset_us"] - self.t0) / 1e6, color="m", ls="--",
                                   lw=1, alpha=1.0 if t["valid"] else 0.4)
+        for e in self.edges:
+            self.ax_t.axvline((e["t_us"] - self.t0) / 1e6, color=EDGE_COLOR,
+                              ls=EDGE_STYLES[e["level"]], lw=1.2)
         handles = (self.ax_t.get_legend_handles_labels()[0]
                    + self.ax_z.get_legend_handles_labels()[0])
         labels = (self.ax_t.get_legend_handles_labels()[1]
                   + self.ax_z.get_legend_handles_labels()[1])
         from matplotlib.lines import Line2D
-        handles += [Line2D([], [], color="c", ls="--"), Line2D([], [], color="m", ls="--")]
-        labels += ["IMU onset", "camera onset"]
+        if taps or streams:
+            handles += [Line2D([], [], color="c", ls="--"), Line2D([], [], color="m", ls="--")]
+            labels += ["IMU onset", "camera onset"]
+        if self.edges:
+            kinds = " / ".join(sorted({edge_kind(e) for e in self.edges}))
+            handles += [Line2D([], [], color=EDGE_COLOR, ls=EDGE_STYLES[1]),
+                        Line2D([], [], color=EDGE_COLOR, ls=EDGE_STYLES[0])]
+            labels += ["%s: on" % kinds, "%s: off" % kinds]
         self.ax_t.legend(handles, labels, loc="upper right", fontsize=8)
         self.span = None
         self.img = self.diff = None
@@ -585,10 +822,13 @@ class Review:
 
         # Controls: they work without keyboard focus, which a window does not
         # always get (keys go to whatever the window manager gave focus to).
-        bar = outer[3].subgridspec(1, 7, width_ratios=[1, 1, 1, 1, 1, 1, 7], wspace=0.12)
         specs = [("|< bump", lambda: self.go_tap(-1)), ("< frame", lambda: self.step(-1)),
                  ("play", self.toggle_play), ("frame >", lambda: self.step(1)),
                  ("bump >|", lambda: self.go_tap(1)), ("whole", self.whole)]
+        if self.edges:
+            specs += [("|< edge", lambda: self.go_edge(-1)), ("edge >|", lambda: self.go_edge(1))]
+        bar = outer[3].subgridspec(1, len(specs) + 1, width_ratios=[1] * len(specs) + [7],
+                                   wspace=0.12)
         self.buttons = []
         for i, (label, action) in enumerate(specs):
             button = Button(self.fig.add_subplot(bar[0, i]), label)
@@ -596,7 +836,7 @@ class Review:
             button.on_clicked(lambda event, action=action: action())
             self.buttons.append(button)
         self.play_button = self.buttons[2]
-        self.slider = Slider(self.fig.add_subplot(bar[0, 6]), "", 0,
+        self.slider = Slider(self.fig.add_subplot(bar[0, len(specs)]), "", 0,
                              max(1, len(frames) - 1), valinit=0, valstep=1, valfmt="%d")
         self.slider.on_changed(self._slid)
         self.control_axes = [b.ax for b in self.buttons] + [self.slider.ax]
@@ -607,8 +847,12 @@ class Review:
         self.fig.canvas.mpl_connect("key_press_event", self.on_key)
         self.fig.canvas.mpl_connect("button_press_event", self.on_click)
         self.full_view()
-        self.show_frame(taps[0]["imu_frame"] if taps and taps[0]["imu_frame"] is not None
-                        else 0)
+        if taps and taps[0]["imu_frame"] is not None:
+            self.show_frame(taps[0]["imu_frame"])
+        elif not taps and self.edges and self.edges[0]["frame"] is not None:
+            self.show_frame(self.edges[0]["frame"])
+        else:
+            self.show_frame(0)
 
     # -- drawing --
 
@@ -656,9 +900,25 @@ class Review:
                 best = (d, n, t)
         return None if best is None else best[1:]
 
-    def _row_line(self, ax, rows, f, row, color):
+    def nearest_edge(self, k):
+        """(index, edge) of the edge nearest frame k's stamp, within
+        NEAR_TAP_US; None when there is none that close."""
+        stamp = self.frames[k].stamp_us
+        best = None
+        for n, e in enumerate(self.edges):
+            d = abs(e["t_us"] - stamp)
+            if d <= NEAR_TAP_US and (best is None or d < best[0]):
+                best = (d, n, e)
+        return None if best is None else best[1:]
+
+    def edges_in(self, k):
+        """The edges frame k shows: the ones that fall on it, and one in the
+        blanking after it whose exposure its last rows still span."""
+        return [e for e in self.edges if e["frame"] == k or e["lit_frame"] == k]
+
+    def _row_line(self, ax, rows, f, row, color, ls="-"):
         frac = row / max(1, f.height - 1)
-        return ax.axhline(frac * (rows - 1), color=color, lw=1.2)
+        return ax.axhline(frac * (rows - 1), color=color, lw=1.2, ls=ls)
 
     def show_frame(self, k):
         k = max(0, min(int(k), len(self.frames) - 1))
@@ -695,9 +955,16 @@ class Review:
                     for ax, rows in ((self.ax_img, rgb.shape[0]), (self.ax_diff, change.shape[0])):
                         self.row_lines.append(self._row_line(ax, rows, f, t[key + "_row"], color))
                     notes.append("%s row %d" % (what, round(t[key + "_row"])))
+        for e in self.edges_in(k):
+            if e["frame"] == k and e["row"] is not None:
+                for ax, rows in ((self.ax_img, rgb.shape[0]), (self.ax_diff, change.shape[0])):
+                    self.row_lines.append(self._row_line(ax, rows, f, e["row"], EDGE_COLOR,
+                                                         EDGE_STYLES[e["level"]]))
+            notes.append(edge_text(e, k, self.frames))
 
         near = self.nearest_tap(k)
-        self._draw_strip(k, near)
+        near_edge = self.nearest_edge(k) if near is None else None
+        self._draw_strip(k, near, near_edge)
 
         if self.span is not None:
             self.span.remove()
@@ -718,6 +985,10 @@ class Review:
         if near is not None:
             since = "   %+.1f ms from bump %d's IMU onset" % (
                 (f.stamp_us - near[1]["imu_onset_us"]) / 1000.0, near[0] + 1)
+        elif near_edge is not None:
+            since = "   %+.1f ms from %s %d" % (
+                (f.stamp_us - near_edge[1]["t_us"]) / 1000.0, edge_kind(near_edge[1]),
+                near_edge[1]["n"])
         self.fig.suptitle("frame %d / %d   %s   (+%.3f s)%s   %s" % (
             k, len(self.frames) - 1, clock_text(f.stamp_us), (f.stamp_us - self.t0) / 1e6,
             since, ", ".join(flags) or "fit settled"), fontsize=11, family="monospace")
@@ -744,10 +1015,11 @@ class Review:
                 self._syncing = False
         self.fig.canvas.draw_idle()
 
-    def _draw_strip(self, k, near):
+    def _draw_strip(self, k, near, near_edge=None):
         """STRIP frames around k: the IMU onset's frame outlined cyan (its row
-        drawn), the camera onset's magenta, the frame on screen gold; each
-        titled with its time from the nearby bump's IMU onset."""
+        drawn), the camera onset's magenta, an edge's green (its row drawn),
+        the frame on screen gold; each titled with its time from the nearby
+        bump's IMU onset, or else from the nearby edge."""
         for line in self.strip_lines:
             line.remove()
         self.strip_lines = []
@@ -770,6 +1042,11 @@ class Review:
                 self.strip_img[i].set_data(thumb)
             f = self.frames[j]
             color, width = "0.7", 0.8
+            for e in self.edges_in(j):
+                color, width = EDGE_COLOR, 3.0
+                if e["frame"] == j and e["row"] is not None:
+                    self.strip_lines.append(self._row_line(ax, thumb.shape[0], f, e["row"],
+                                                           EDGE_COLOR, EDGE_STYLES[e["level"]]))
             if tap is not None and tap["camera_frame"] == j:
                 color, width = "m", 3.0
             if tap is not None and tap["imu_frame"] == j:
@@ -783,6 +1060,8 @@ class Review:
                         self.strip_lines.append(
                             self._row_line(ax, thumb.shape[0], f, tap[key + "_row"], c))
                 label = "%d   %+.0f ms" % (j, (f.stamp_us - tap["imu_onset_us"]) / 1000.0)
+            elif near_edge is not None:
+                label = "%d   %+.0f ms" % (j, (f.stamp_us - near_edge[1]["t_us"]) / 1000.0)
             else:
                 label = "%d   +%.2f s" % (j, (f.stamp_us - self.t0) / 1e6)
             ax.set_title(label, fontsize=8, family="monospace",
@@ -831,6 +1110,35 @@ class Review:
         k = t["imu_frame"] if t["imu_frame"] is not None else self.frame_at(t["imu_onset_us"])
         self.show_frame(k)
 
+    def go_edge(self, step):
+        """To the next edge after the frame on screen (step > 0) or the last
+        one before it, wrapping round, as go_tap: the frame it falls on, the
+        time axis +-150 ms around it."""
+        if not self.edges:
+            return
+        stamp = self.frames[self.k].stamp_us
+        # An edge the frame on screen shows is "here", not next: compared by
+        # frame where it has one, by time where it fell outside the frames.
+        here = 0.5 * max(frame_period_us(self.frames), self.frames[self.k].readout_us) + 1000
+
+        def ahead(e):
+            return e["frame"] > self.k if e["frame"] is not None else e["t_us"] > stamp + here
+
+        def behind(e):
+            return e["frame"] < self.k if e["frame"] is not None else e["t_us"] < stamp - here
+
+        if step > 0:
+            later = [i for i, e in enumerate(self.edges) if ahead(e)]
+            i = later[0] if later else 0
+        else:
+            earlier = [i for i, e in enumerate(self.edges) if behind(e)]
+            i = earlier[-1] if earlier else len(self.edges) - 1
+        self.edge_i = i
+        e = self.edges[i]
+        centre = (e["t_us"] - self.t0) / 1e6
+        self.ax_t.set_xlim(centre - TAP_VIEW_US / 1e6, centre + TAP_VIEW_US / 1e6)
+        self.show_frame(e["frame"] if e["frame"] is not None else self.frame_at(e["t_us"]))
+
     def frame_at(self, t_us):
         k, _, _ = locate(self.frames, self.starts, t_us)
         if k is None:
@@ -877,6 +1185,10 @@ class Review:
             self.go_tap(1)
         elif key in ("down", "p"):
             self.go_tap(-1)
+        elif key in ("e", "]"):
+            self.go_edge(1)
+        elif key in ("E", "shift+e", "shift+E", "["):
+            self.go_edge(-1)
         elif key == " ":
             self.toggle_play()
         elif key == "f":
@@ -898,18 +1210,27 @@ class Review:
 
 # Keys the window uses that matplotlib binds by default.
 FREED_KEYMAPS = ("keymap.back", "keymap.forward", "keymap.fullscreen", "keymap.pan")
-# matplotlib has no default binding for space, n, p, up or down.
+# matplotlib has no default binding for space, n, p, e, E, [, ], up or down.
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Review a recording: the camera's frames against an IMU, bump by bump")
+        description="Review a recording: the camera's frames against an IMU, bump by bump, "
+                    "and against the edges of a touch input (or LED) filmed by the camera",
+        epilog="Window: " + HELP + ". Edges are drawn green: solid on, dotted off.")
     parser.add_argument("bags", nargs="+", help="bag directories (ros2 bag record -o ...)")
     parser.add_argument("--imu", default="",
                         help="the reference accelerometer stream, source:node:report "
                              "(default: direct_imu:0:1 if recorded, else the first)")
-    parser.add_argument("--out", default="", help="where the frames and taps.csv go "
-                        "(default: <first bag>_review)")
+    parser.add_argument("--edges", default="auto",
+                        help="edge stream(s) to show, comma-separated source:node:report: "
+                             "bear_ptp:2:131 (a node's touch input), direct_imu:0:131, "
+                             "touch:0:27 (gpio_edges: a touch input on the camera host's "
+                             "GPIO27), led_sync:0:0 (camera_led_sync's Pi GPIO edges); 'auto' "
+                             "(the default) every recorded touch input (report 131, or "
+                             "source touch), 'none' none")
+    parser.add_argument("--out", default="", help="where the frames, taps.csv and edges.csv "
+                        "go (default: <first bag>_review)")
     parser.add_argument("--threshold", type=float, default=2.0,
                         help="IMU bump size, m/s^2 (default 2)")
     parser.add_argument("--z-threshold", type=float, default=6.0,
@@ -918,11 +1239,15 @@ def main(argv=None):
                         help="camera onsets looked for within this of the IMU's (default 100)")
     parser.add_argument("--image-topic", default="/camera/image_raw/compressed")
     parser.add_argument("--timing-topic", default="/camera/frame_timing")
-    parser.add_argument("--no-gui", action="store_true", help="the table only")
+    parser.add_argument("--no-gui", action="store_true", help="the tables only")
     args = parser.parse_args(argv)
 
     out = args.out or args.bags[0].rstrip("/") + "_review"
-    frames, streams = read_bags(args.bags, out, args.image_topic, args.timing_topic)
+    named = [] if args.edges.strip() in ("auto", "none", "") else \
+        [w.strip() for w in args.edges.split(",") if w.strip()]
+    frames, streams, recorded_edges = read_bags(args.bags, out, args.image_topic,
+                                                args.timing_topic, with_edges=True,
+                                                edge_streams=named)
     if len(frames) < 3:
         print("no camera frames on %s in %s" % (args.image_topic, ", ".join(args.bags)),
               file=sys.stderr)
@@ -931,31 +1256,57 @@ def main(argv=None):
         print("note: no %s in the bags: rows are timed with readout 0 (whole frames)"
               % args.timing_topic, file=sys.stderr)
     fill_untimed(frames)
-    if not streams:
+    chosen, missing = select_edges(recorded_edges, args.edges)
+    if missing:
+        print("no edge stream %s; recorded: %s" % (
+            ", ".join(missing), ", ".join(sorted(recorded_edges)) or "none"), file=sys.stderr)
+        return 1
+    if not streams and not chosen:
         print("no accelerometer (m/s^2) SensorSample topic in %s: record the IMU's topic too "
-              "(/direct_imu/samples or /bear_ptp/samples)" % ", ".join(args.bags),
+              "(/direct_imu/samples or /bear_ptp/samples), or a touch input's edges "
+              "(report 131, or gpio_edges' touch:0:27; --edges)" % ", ".join(args.bags),
               file=sys.stderr)
         return 1
-    reference = args.imu or ("direct_imu:0:1" if "direct_imu:0:1" in streams
-                             else sorted(streams)[0])
-    if reference not in streams:
-        print("no stream %s; recorded: %s" % (reference, ", ".join(sorted(streams))),
-              file=sys.stderr)
-        return 1
+    reference = None
+    if streams or args.imu:
+        reference = args.imu or ("direct_imu:0:1" if "direct_imu:0:1" in streams
+                                 else sorted(streams)[0])
+        if reference not in streams:
+            print("no stream %s; recorded: %s" % (reference, ", ".join(sorted(streams))
+                                                  or "no accelerometer"), file=sys.stderr)
+            return 1
     span = (frames[-1].stamp_us - frames[0].stamp_us) / 1e6
     print("%d frames over %.1f s (%.2f fps), %d not settled, %d provisional; "
-          "accelerometers: %s; reference %s" % (
+          "accelerometers: %s%s; edges: %s" % (
               len(frames), span, (len(frames) - 1) / span if span else 0,
               sum(1 for f in frames if not f.settled), sum(1 for f in frames if f.provisional),
-              ", ".join("%s (%d)" % (s, streams[s][0].size) for s in sorted(streams)),
-              reference))
-    taps, samples, _ = find_taps(frames, streams, reference, args.threshold, args.z_threshold,
-                                 args.max_lag_ms)
-    for line in report_lines(taps, frames):
-        print(line)
-    csv_path = os.path.join(out, "taps.csv")
-    write_csv(csv_path, taps, frames)
-    print("frames in %s, the table in %s" % (os.path.join(out, "frames"), csv_path))
+              ", ".join("%s (%d)" % (s, streams[s][0].size) for s in sorted(streams)) or "none",
+              "; reference %s" % reference if reference else "",
+              ", ".join("%s (%d)" % (s, len(chosen[s])) for s in sorted(chosen)) or "none"))
+    taps, samples = [], []
+    if reference:
+        taps, samples, _ = find_taps(frames, streams, reference, args.threshold,
+                                     args.z_threshold, args.max_lag_ms)
+        for line in report_lines(taps, frames):
+            print(line)
+        csv_path = os.path.join(out, "taps.csv")
+        write_csv(csv_path, taps, frames)
+        print("frames in %s, the table in %s" % (os.path.join(out, "frames"), csv_path))
+    else:
+        print("no accelerometer recorded: the edges only, no bumps")
+    edges = locate_edges(frames, chosen)
+    mesh = sorted({e["clock"] for e in edges if e["clock"] in MESH_CLOCKS})
+    if mesh:
+        print("note: edges stamped on the mesh's clock (clock %s), frames on the camera "
+              "host's: the frame and row an edge lands on include that host's offset from "
+              "the mesh as well as the error of the camera's delay_us (end to end, as wanted)"
+              % "/".join(str(c) for c in mesh))
+    if chosen:
+        for line in edge_report_lines(edges, frames):
+            print(line)
+        edges_path = os.path.join(out, "edges.csv")
+        write_edges_csv(edges_path, edges, frames)
+        print("frames in %s, the edges in %s" % (os.path.join(out, "frames"), edges_path))
     if args.no_gui:
         return 0
 
@@ -971,7 +1322,8 @@ def main(argv=None):
         if key in matplotlib.rcParams:
             matplotlib.rcParams[key] = []
     print(HELP)
-    window = Review(plt, frames, streams, reference, taps, samples)  # noqa: F841  (kept alive)
+    window = Review(plt, frames, streams, reference, taps, samples,  # noqa: F841  (kept alive)
+                    edges=edges)
     plt.show()
     return 0
 

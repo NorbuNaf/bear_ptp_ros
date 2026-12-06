@@ -19,6 +19,12 @@ Subscribing to the raw sample topics rather than /timeline shows each
 stream as soon as it arrives; the stitcher holds /timeline back by up to
 max_delay_s for ordering, which a plot does not need.
 
+Edge streams (Bear_PTP's touch input, report 0x83 on GP27, and
+camera_led_sync's led_sync:0:0) are drawn as vertical lines across the |a|
+panel at each edge's stamp, solid where the line went on (touched, LED lit)
+and dashed where it went off, so a touch can be read against the shakes it
+caused and against the camera's frames; show_edges:=false leaves them out.
+
 Space (or the Pause button) freezes the window for a closer look; the
 scroll wheel zooms the time axis about the pointer, down to fractions of a
 millisecond, the ticks gaining decimals as it goes (see Figure).
@@ -52,7 +58,7 @@ from rclpy.node import Node
 from bear_ptp_msgs.msg import AlignmentEstimate, SensorSample
 
 from .csvlog import stream_id, time_to_us
-from .overlay import COLORS
+from .overlay import COLORS, EDGE_COLORS
 from .rolling import RollingStreams
 from .stitcher import SimTimeRefused, coerce_number, qos
 
@@ -78,6 +84,10 @@ class LivePlot(Node):
         self.refresh_hz = self._number("refresh_hz", 5.0, float, "redraws per second")
         qos_depth = self._number("qos_depth", 1000, int)
         inputs_reliable = bool(self.declare_parameter("inputs_reliable", True).value)
+        self.show_edges = bool(self.declare_parameter(
+            "show_edges", True, ParameterDescriptor(
+                description="draw edge streams (touch input report 0x83, led_sync:0:0) as "
+                            "vertical lines across the |a| panel")).value)
         if self.window_s <= 0 or self.lag_history_s <= 0 or self.refresh_hz <= 0:
             raise ValueError("window_s, lag_history_s and refresh_hz must be positive")
 
@@ -85,7 +95,7 @@ class LivePlot(Node):
         # stamps published on this host are on.
         self._system_clock = Clock(clock_type=ClockType.SYSTEM_TIME)
         self._lock = threading.Lock()
-        self.data = RollingStreams(self.window_s, self.lag_history_s)
+        self.data = RollingStreams(self.window_s, self.lag_history_s, edges=self.show_edges)
 
         self.inputs_qos = qos(qos_depth, inputs_reliable)
         self._subs = [self.create_subscription(SensorSample, topic, self.on_sample,
@@ -132,6 +142,31 @@ class LivePlot(Node):
     def snapshot(self):
         with self._lock:
             return self.data.snapshot(self.now_us())
+
+
+EDGE_LABEL = "%s edges (solid: on, dashed: off)"
+
+
+def edge_collections(ax, color, label):
+    """Two LineCollections on ax, rises (solid) and falls (dashed), spanning
+    the axes' full height at data x: kept out of the data limits and of
+    ax.get_lines(), so neither autoscaling nor Figure.fit_y sees them."""
+    from matplotlib.collections import LineCollection
+    from matplotlib.transforms import blended_transform_factory
+    transform = blended_transform_factory(ax.transData, ax.transAxes)
+    out = []
+    for style, text in (("solid", label), ("dashed", "_nolegend_")):
+        coll = LineCollection([], colors=color, linestyles=style, linewidths=1.1,
+                              transform=transform, label=text, zorder=1.5)
+        ax.add_collection(coll, autolim=False)
+        out.append(coll)
+    return tuple(out)
+
+
+def set_edges(rise, fall, x, levels):
+    """Each edge at x[i] (data units) to the rise or fall collection."""
+    rise.set_segments([[(t, 0.0), (t, 1.0)] for t, v in zip(x, levels) if v])
+    fall.set_segments([[(t, 0.0), (t, 1.0)] for t, v in zip(x, levels) if not v])
 
 
 # Plot x coordinates are Unix seconds. A float64 near 1.8e9 resolves 0.24 µs,
@@ -188,6 +223,7 @@ class Figure:
             constrained_layout=True)
         self.lines = {}
         self.lag_lines = {}
+        self.edge_marks = {}      # edge stream -> (rise, fall) LineCollections
         self.ax.set_ylabel("|a| (m/s²)")
         self.lag_ax.set_ylabel("lag (µs)")
         self.lag_ax.set_title("Stitcher lag against the reference (positive = stamped late)")
@@ -348,6 +384,15 @@ class Figure:
                 stream, "-" if age_ms is None else "%+.1f ms" % age_ms))
             if x:
                 right = max(right, now_s + x[-1])
+        for stream, (x, levels) in sorted(snap.get("edges", {}).items()):
+            marks = self.edge_marks.get(stream)
+            if marks is None:
+                marks = self.edge_marks[stream] = edge_collections(
+                    self.ax, EDGE_COLORS[len(self.edge_marks) % len(EDGE_COLORS)],
+                    EDGE_LABEL % stream)
+            set_edges(*marks, [now_s + t for t in x], levels)
+            if x:
+                right = max(right, now_s + x[-1])
         # A stream on a host whose clock is ahead lands right of now.
         self.ax.set_xlim(now_s - self.window_s, right + 0.05 * self.window_s)
         self.ax.relim()
@@ -371,7 +416,8 @@ class Figure:
             # the zero line alone (±1e-17).
             self.lag_ax.set_ylim(-1000.0, 1000.0)
 
-        for ax, lines in ((self.ax, self.lines), (self.lag_ax, self.lag_lines)):
+        for ax, lines in ((self.ax, {**self.lines, **self.edge_marks}),
+                          (self.lag_ax, self.lag_lines)):
             if lines:
                 ax.legend(loc="upper left", fontsize="small", frameon=False)
 

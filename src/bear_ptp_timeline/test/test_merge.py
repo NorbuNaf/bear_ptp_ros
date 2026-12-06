@@ -274,3 +274,152 @@ def test_the_old_quarter_second_delay_broke_order_at_every_recal():
     merger = TimelineMerger(max_delay_us=250 * MS, source_timeout_us=1_000 * MS)
     drive(merger, recal_halt(), step_us=5 * MS)
     assert merger.late > 100
+
+
+# -- self-paced edge streams ----------------------------------------------------------------------
+
+def touch_node(seconds=12, edge_every_s=3.0, poll_us=300, mpu_lag_us=2_200, path_us=5 * MS,
+               edge_stream="bear_ptp:2:131", seed=7):
+    """One mesh node with an MPU6050 at 500 Hz and the touch input, plus
+    the direct IMU (BNO085, 125 Hz, 2 ms path) on its own device.
+
+    The node's ring is first in, first out: an MPU sample enters it when
+    read, ~0.3 ms after its data-ready edge, stamped that edge less
+    mpu_lag_us; a touch edge enters at the driver's next poll, poll_us after
+    its interrupt, stamped at the interrupt. Both then share the node's
+    link (path_us, with jitter, never overtaking each other)."""
+    rng = random.Random(seed)
+    ring = []
+    for n in range(int(seconds * 500)):
+        drdy = T0 + n * 2 * MS + 137
+        ring.append((drdy + 300, "bear_ptp:2:128", drdy - mpu_lag_us, ("mpu", n)))
+    edges = []
+    t = T0 + 500 * MS
+    while t < T0 + int((seconds - 0.5) * 1e6):
+        edges.append(t)
+        t += int(edge_every_s * 1e6) + rng.randint(-200 * MS, 200 * MS)
+    for n, t in enumerate(edges):
+        ring.append((t + poll_us, edge_stream, t, ("edge", n)))
+    ring.sort(key=lambda r: r[0])
+    events = []
+    last = None
+    for pushed, stream, stamp, item in ring:
+        arrival = pushed + path_us + rng.randint(0, 1500)
+        if last is not None:
+            arrival = max(arrival, last)        # one link, in ring order
+        last = arrival
+        events.append((arrival, stream, stamp, item))
+    for n in range(int(seconds * 125)):
+        # From 20 ms on: both devices are talking before either is released.
+        stamp = T0 + 20 * MS + n * 8 * MS
+        events.append((stamp + 2 * MS + rng.randint(0, 500), "direct_imu:0:1", stamp, ("d", n)))
+    return events, edges
+
+
+def defaults_merger(**kwargs):
+    return TimelineMerger(max_delay_us=round(DEFAULT_MAX_DELAY_S * 1e6),
+                          source_timeout_us=round(DEFAULT_SOURCE_TIMEOUT_S * 1e6),
+                          max_future_us=round(DEFAULT_MAX_FUTURE_S * 1e6),
+                          max_past_us=round(DEFAULT_MAX_PAST_S * 1e6), **kwargs)
+
+
+def release_delays(merger, events, step_us=1 * MS):
+    """Per released sample: (stream, released at - arrival), and the output.
+    The last 200 ms of arrivals are left out of the delays and of
+    merger.steady_forced: there one device stops before the other, and
+    its last samples wait out source_timeout as at any unplugging."""
+    arrival = {(e[1], e[3]): e[0] for e in events}
+    events = sorted(events, key=lambda e: e[0])
+    tail = events[-1][0] - 200 * MS
+    out, delays = [], []
+    now, i = events[0][0], 0
+    merger.steady_forced = None
+    while i < len(events) or merger.pending():
+        if merger.steady_forced is None and now >= tail:
+            merger.steady_forced = merger.forced
+        while i < len(events) and events[i][0] <= now:
+            a, stream, stamp, item = events[i]
+            merger.push(stream, stamp, item, a)
+            i += 1
+        for r in merger.pop_ready(now):
+            out.append(r)
+            if arrival[(r[1], r[2])] < tail:
+                delays.append((r[1], now - arrival[(r[1], r[2])]))
+        now += step_us
+        if i >= len(events) and now > events[-1][0] + 3_000 * MS:
+            out.extend(merger.flush())
+            break
+    return out, delays
+
+
+def test_an_edge_stream_no_longer_stalls_the_imus():
+    events, edges = touch_node()
+    merger = defaults_merger()
+    out, delays = release_delays(merger, events)
+    stamps = [r[0] for r in out]
+    assert len(out) == len(events) and len(edges) >= 3
+    # In order, nothing late, nothing forced out by max_delay ...
+    assert stamps == sorted(stamps) and merger.late == 0 and merger.steady_forced == 0
+    # ... and the IMUs wait for the node's path (5-7 ms) and the event
+    # margin (50 ms), not for max_delay (1.5 s, which the old rule cost).
+    imu = [d for s, d in delays if s != "bear_ptp:2:131"]
+    assert max(imu) < merger.event_margin_us + 20 * MS
+    assert merger.stream_stats()["bear_ptp:2:131"]["event"] is True
+    assert [r[2][1] for r in out if r[1] == "bear_ptp:2:131"] == list(range(len(edges)))
+
+
+def test_held_to_its_last_edge_the_edge_stream_stalled_everything():
+    # The old rule (every stream continuous): after each edge the watermark
+    # sat at the edge's stamp for source_timeout, and everything else went
+    # out through max_delay, 1.5 s late.
+    events, _ = touch_node()
+    merger = defaults_merger(event_stream=None)
+    _, delays = release_delays(merger, events)
+    assert merger.steady_forced > 1000
+    assert max(d for s, d in delays if s == "direct_imu:0:1") > 1_400 * MS
+
+
+def test_an_edge_slower_to_its_poll_than_the_mpu_lag_stays_in_order():
+    # The poll comes 4 ms after the interrupt, later than the MPU's 2.2 ms
+    # stamp lag: the edge leaves the ring behind MPU samples stamped after
+    # it. The event margin covers that; without one it would go out late.
+    events, _ = touch_node(poll_us=4 * MS)
+    merger = defaults_merger()
+    out, _ = release_delays(merger, events)
+    assert merger.late == 0 and [r[0] for r in out] == sorted(r[0] for r in out)
+    tight = defaults_merger(event_margin_us=0)
+    release_delays(tight, touch_node(poll_us=4 * MS)[0])
+    assert tight.stream_stats()["bear_ptp:2:131"]["late"] > 0
+
+
+def test_an_edge_stream_alone_on_its_device_still_holds_the_watermark():
+    # A node with the touch input and no IMU has no sibling to borrow
+    # progress from: it holds the watermark at its last edge as any stream
+    # does (no reordering; the cost is max_delay's latency, documented).
+    merger = TimelineMerger(max_delay_us=1_500 * MS, source_timeout_us=2_000 * MS)
+    merger.push("bear_ptp:4:131", T0, ("edge", 0), T0 + 5 * MS)
+    for n in range(1, 200):
+        merger.push("direct_imu:0:1", T0 + n * 8 * MS, n, T0 + n * 8 * MS + 2 * MS)
+    now = T0 + 200 * 8 * MS
+    assert merger.watermark(now) == T0
+    # The led_sync stream is an edge stream too; a plain id never is.
+    assert merger.event_stream("led_sync:0:0") and not merger.event_stream("slow")
+    # So are gpio_edges' (source "touch", report = its GPIO line).
+    assert merger.event_stream("touch:0:27") and merger.event_stream("touch:0:5")
+    assert not merger.event_stream("bear_ptp:2:27") and not merger.event_stream("touch")
+
+
+def test_the_edge_streams_lift_follows_its_device_not_another():
+    merger = TimelineMerger(max_delay_us=1_500 * MS, source_timeout_us=2_000 * MS,
+                            event_margin_us=50 * MS)
+    merger.push("bear_ptp:2:131", T0, "e", T0 + 5 * MS)
+    merger.push("bear_ptp:3:1", T0 + 900 * MS, "other node", T0 + 905 * MS)
+    # Another node's progress says nothing about node 2's ring.
+    assert merger.watermark(T0 + 906 * MS) == T0
+    merger.push("bear_ptp:2:128", T0 + 800 * MS, "sibling", T0 + 906 * MS)
+    assert merger.watermark(T0 + 907 * MS) == T0 + 750 * MS
+    # The continuous streams are not lifted: the sibling's own stamp counts.
+    merger.push("bear_ptp:2:131", T0 + 850 * MS, "e2", T0 + 908 * MS)
+    assert merger.watermark(T0 + 909 * MS) == T0 + 800 * MS
+    with pytest.raises(ValueError):
+        TimelineMerger(max_delay_us=1, source_timeout_us=1, event_margin_us=-1)

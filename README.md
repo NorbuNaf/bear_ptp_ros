@@ -98,7 +98,7 @@ design (see `max_delay_s`).
 | `/bear_ptp/samples` | `bear_ptp_msgs/SensorSample` | `mesh_bridge` | every data frame of every child, SI units, `source` "bear_ptp", `frame_id` `bear_ptp/node<N>` |
 | `/direct_imu/samples` | `bear_ptp_msgs/SensorSample` | `direct_imu` | every sample of the direct IMU, SI units, `source` "direct_imu", node 0, `clock` = `CLOCK_HOST_FIT` |
 | `/direct_imu/imu` | `sensor_msgs/Imu` | `direct_imu` | the same samples, only the field the report gives; absent fields have covariance[0] = −1 (REP-145). Accelerometer (0x01, 0x80) → `linear_acceleration`, gyro (0x02, 0x81, rad/s) → `angular_velocity`, rotation vectors (0x05, 0x08) → `orientation`; the BNO085's gravity-free linear acceleration (0x04) and gravity (0x06) are not accelerometer readings and go out on `samples` only |
-| `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | both bridges and the camera nodes, 1 Hz | master state, session, seeds, seed RTT, step; per child rate, lost, sequence gaps, latency floor, backwards stamps; direct clock fit points, span, ready, RTT floor, residual, drift, re-anchors; the publish queue. The camera's device and its timing (`uvc_camera: device`, `uvc_camera: timing`), the LED's edges (`led_sync: led`), the calibrations (`camera_led_calib: calibration`, `camera_tap_calib: taps`) |
+| `/diagnostics` | `diagnostic_msgs/DiagnosticArray` | both bridges and the camera nodes, 1 Hz | master state, session, seeds, seed RTT, step; per child rate, lost, sequence gaps, latency floor, backwards stamps; direct clock fit points, span, ready, RTT floor, residual, drift, re-anchors; the publish queue. The camera's device and its timing (`uvc_camera: device`, `uvc_camera: timing`), the LED's edges (`led_sync: led`), the touch sensor's GPIO edges (`gpio_edges: <line>`), the calibrations (`camera_led_calib: calibration`, `camera_tap_calib: taps`) |
 | `/timeline` | `bear_ptp_msgs/SensorSample` | `stitcher` | every input sample, republished in stamp order |
 | `/timeline/alignment` | `bear_ptp_msgs/AlignmentEstimate` | `stitcher` | measured lag of each compared stream against the reference: in `events` mode one estimate per bump (`other` = `<stream> (bump)`) and the median of the last `event_median_n` valid ones (`other` = the stream), once per new bump; in `window` mode one per `period_s` |
 | `/camera/image_raw/compressed` | `sensor_msgs/CompressedImage` | `uvc_camera` | every frame, the camera's MJPEG as it came (`format` "jpeg"; the standard Huffman tables added where the camera leaves them out), `header.stamp` = mid-exposure of the middle row ([Camera](#camera-uvc-on-the-same-clock)); reliable, depth 2 |
@@ -106,11 +106,17 @@ design (see `max_delay_s`).
 | `/camera/frame_timing` | `bear_ptp_msgs/FrameTiming` | `uvc_camera` | per frame, with the image's header: how the stamp was made (driver stamp, fitted stamp, fit residual, period, `delay_us`, exposure, readout), whether the fit is ready and settled (`fit_ready`, `fit_settled`), sequence, `index` and whether it is still open (`provisional`), skipped frames, `received`; reliable, depth 100 |
 | `/camera/image_raw` | `sensor_msgs/Image` | `uvc_camera` | only with `publish_raw`: rgb8 decoded from MJPEG, or YUYV as it came |
 | `/led_sync/edges` | `bear_ptp_msgs/SensorSample` | `led_sync` | one per LED edge, stamped with the midpoint of the clock reads around the GPIO write; stream `led_sync:0:0`, `values` [1] on and [0] off, `status` 1 = imprecise, `clock` = `CLOCK_HOST` |
-| `/camera/alignment` | `bear_ptp_msgs/AlignmentEstimate` | `camera_led_calib`, `camera_tap_calib` | how late the camera's stamps are: against the LED (`other` `camera:<frame_id>`, reference `led_sync:0:0`, every 5 s), or against an IMU from taps (`camera:<frame_id> (tap)` per tap, the median of the last 10 as `camera:<frame_id>`) |
+| `/touch/edges` | `bear_ptp_msgs/SensorSample` | `gpio_edges` | one ON and one OFF per touch of the touch sensor on the camera Pi's GPIO27 (deglitched, `hold_us`), `header.stamp` = the kernel's `CLOCK_REALTIME` stamp from the GPIO interrupt; stream `touch:0:27`, `values` [level after the edge (1 touched), edge counter], `clock` = `CLOCK_HOST` ([the touch check](#the-touch-check-a-touch-sensors-edges-against-the-frames)) |
+| `/camera/alignment` | `bear_ptp_msgs/AlignmentEstimate` | `camera_led_calib`, `camera_tap_calib` | how late the camera's stamps are: against the LED (`other` `camera:<frame_id>`, reference `led_sync:0:0`, every 5 s), against a touch sensor's edges on the camera Pi's GPIO27 (reference `touch:0:27`, the camera's own clock) or on the IMUs' clock (reference `bear_ptp:<N>:131` or `direct_imu:0:131`, the lag end to end: [the touch check](#the-touch-check-a-touch-sensors-edges-against-the-frames)), or against an IMU from taps (`camera:<frame_id> (tap)` per tap, the median of the last 10 as `camera:<frame_id>`) |
 
 A stream is named `<source>:<node>:<report>`: `direct_imu:0:1` is the direct
 BNO085's accelerometer (SH-2 report 0x01), `bear_ptp:3:1` node 3's BNO085,
-`bear_ptp:2:128` node 2's MPU6050 accelerometer (report 0x80).
+`bear_ptp:2:128` node 2's MPU6050 accelerometer (report 0x80),
+`bear_ptp:2:131` node 2's touch edges on GP27 (report 0x83, opt-in in the
+firmware; `values` [level, edge counter], `unit` "", announced self-paced),
+`touch:0:27` the same kind of edges from `gpio_edges` on the camera Pi's
+GPIO27 (on the camera's clock:
+[the touch check](#the-touch-check-a-touch-sensors-edges-against-the-frames)).
 `AlignmentEstimate.lag_us > 0` means the other stream is stamped **late**
 against the reference: the same shake carries a larger stamp in it.
 
@@ -154,6 +160,7 @@ four nodes, whose parameters are listed under
 | | `max_delay_s` | 1.5 | longest a sample waits for slower streams before it is released anyway; above the children's 1 s RECAL halt, so a seed does not reorder `/timeline` |
 | | `source_timeout_s` | 2.0 | a stream silent this long stops holding the others back; also above the halt |
 | | `max_future_s`, `max_past_s` | 5.0, 5.0 | a stamp more than `max_future_s` after its own arrival is dropped and counted (`future`); one more than `max_past_s` before it is released at once, flagged late, without holding the others back (`stale`); 0 turns a check off |
+| | `event_margin_s` | 0.05 | an edge stream (report 0x83, `led_sync:0:0`) holds the others back only this far behind the newest stamp of another stream of its device (`source:node`), not at its last edge for `source_timeout_s`; must exceed the touch driver's poll delay (well under 1 ms). An edge stream alone on its device holds the watermark as any stream does |
 | | `reference`, `compare` | `direct_imu:0:1`, `[bear_ptp:3:1, bear_ptp:2:128]` | what the lags are measured against, and of what; accelerometer streams only |
 | | `mode` | `events` | `events`: a lag per bump of the reference over `event_window_s` centred on it, and their running median; `window`: a lag over the last `window_s` every `period_s`, where the largest shake in the window decides it and every window holding it repeats it (on hardware, 2026-10-30: gentle bumps ±0.8 ms, one hard knock ±4 ms) |
 | | `event_threshold`, `event_window_s`, `event_min_gap_s` | 0.5, 1.0, 0.3 | `events` mode: a bump is \|a\| this far (m/s²) from its 1 s running median; seconds of signal per bump (`test_setup.yaml`: 0.1, the impact itself, since boards on foam tape ring at different frequencies after it; needs 20 samples of each stream, 200 Hz and up); a bump suppresses smaller ones this close |
@@ -166,12 +173,14 @@ four nodes, whose parameters are listed under
 | `live_plot` | `inputs`, `inputs_reliable` | both sample topics, true | SensorSample topics drawn (m/s² streams), by stamp |
 | | `alignment_topic` | `/timeline/alignment` | lag estimates drawn in the lower panel |
 | | `window_s`, `lag_history_s`, `refresh_hz` | 10.0, 300.0, 5.0 | seconds of signal, seconds of lags, redraws per second |
+| | `show_edges` | true | edge streams (report 0x83, `led_sync:0:0`) drawn as vertical lines across the \|a\| panel, solid on, dashed off |
 | all | `qos_depth`, `reliable` | 1000, true | publisher history and reliability (the bridges' sample topics; the stitcher's `/timeline` and `/timeline/alignment`) |
 
 `max_delay_s` costs latency only while a stream is silent: in steady flow a
 sample waits for the slowest stream's newest stamp, a few ms. During a
 RECAL halt the other streams wait up to about 1 s, and an unplugged board
-holds them back for `source_timeout_s` once.
+holds them back for `source_timeout_s` once. A device that sends an edge
+stream (the touch input) holds them back by `event_margin_s` more.
 
 **Port auto-detection** (`port:=""`): each bridge probes the Pico USB ports
 (RP2040 vendor ID 0x2E8A) and lets a port go at the first line that says what the board is
@@ -805,7 +814,12 @@ the clock of the whole system. A frame and an IMU sample with the same stamp
 saw the same instant, to within what the camera's delay calibration leaves.
 Two tools measure that delay: an LED on a GPIO line switched at known
 instants (`led_sync` and `camera_led_calib`, the calibration), and taps
-seen by the camera and an IMU together (`camera_tap_calib`, a check).
+seen by the camera and an IMU together (`camera_tap_calib`, a check). A
+third check films an LED lit by a touch sensor on the rig whose edges the
+camera's Pi stamps in the kernel on its GPIO27 (`gpio_edges`, the camera's
+clock), or a Pico stamps on the IMUs' clock (the camera against the IMUs,
+end to end): `camera_led_calib` again, [the touch
+check](#the-touch-check-a-touch-sensors-edges-against-the-frames).
 
 **Not with `mesh_clock_port`.** A direct IMU with a mesh child of its own
 (`direct_imu`'s `mesh_clock_port`, `MESH_CLOCK_PORT` in `docker/.env`)
@@ -814,8 +828,8 @@ clock alone, and the camera has no such option. Its samples and the frames
 are then on two clocks, apart by however far the host's system clock is
 from the mesh: 1.37 ms with chrony following the PC over Wi-Fi
 (2026-11-02, above). The LED calibration cannot see that offset (the LED's
-edges are stamped on the camera's clock); `camera_tap_calib` warns, but
-cannot tell how large it is. On a host that runs the camera, put the system
+edges are stamped on the camera's clock); `camera_tap_calib` and the touch
+check warn, but cannot tell it from the camera's delay. On a host that runs the camera, put the system
 clock on the mesh with `bear-mesh-time.service` and leave
 `MESH_CLOCK_PORT` empty.
 
@@ -1684,6 +1698,229 @@ One calibration holds for one camera, mode (size, rate and format) and host
 (USB controller, kernel, `hwtimestamps`): measure each mode you use, on the
 host that will run it, and again when any of those changes.
 
+### The touch check (a touch sensor's edges against the frames)
+
+A capacitive touch sensor (a TTP223 module: push-pull output, high while
+touched) lights an LED that the camera films, and the same output goes to
+a GPIO input that stamps every edge where it happens. Mounted on the rig
+with the IMUs, a tap on the pad is a bump the IMUs feel, an LED the camera
+sees and an edge with an exact stamp, all in one recording.
+`camera_led_calib` measures the frames against these edges as it does
+against `led_sync`'s. The sensor's own sensing delay (tens of ms on a
+TTP223) comes before both the LED and the pin, so it drops out. There are
+two places for the input:
+
+- **The camera's Pi, GPIO27 (the default).** `gpio_edges` requests the
+  line from the kernel with both edges and `EVENT_CLOCK_REALTIME` (GPIO
+  uAPI v2, Linux 5.11+; plain `python3`, no libgpiod). The kernel stamps
+  each edge on `CLOCK_REALTIME` in the GPIO interrupt, the clock the
+  camera stamps its frames on, and queues it; the node reads the queue,
+  makes one ON and one OFF per touch of it (`hold_us`, below) and
+  publishes them on `/touch/edges` as stream `touch:0:27` (`clock` 5,
+  `CLOCK_HOST`). Edges and frames are on one clock, as with `led_sync`, so
+  the result is a `delay_us` measurement like the LED calibration's, made
+  with the pad on the rig.
+- **A Pico's GP27 (`gpio_edges:=false`).** The Pico (a mesh child, or the
+  direct IMU) stamps every GP27 edge on its timer and sends it down the
+  IMUs' own path as report 0x83 (131): `bear_ptp:<N>:131` on
+  `/bear_ptp/samples` (clock 1 or 2) or `direct_imu:0:131` on
+  `/direct_imu/samples` (clock 3, or 4 with `mesh_clock_port`). The lag is
+  then end to end against the IMUs' clock: the camera's delay error plus
+  the camera host's offset from the mesh, which the LED calibration cannot
+  see.
+
+`gpio_edges` publishes one `SensorSample` per edge: `header.stamp` = the
+kernel's stamp to the nanosecond, `values` [level after the edge (1
+touched, LED lit; 0 released), edge counter (the published edges', from 1;
+with `hold_us` 0 the kernel's `line_seqno`)], `raw` [level, the counter's
+low 16 bits as int16], `seq` = the counter, `lost` = events the kernel
+dropped from a full queue so far (gaps in its `line_seqno`), `status` 0
+(precise; 1 imprecise, below), `unit` "", `received` = when the node read
+it (for an OFF, when its hold ended). It publishes from a thread of its
+own, through a queue of 10000 edges: the reader only reads, filters and
+queues, so a subscriber that stalls the reliable publisher (a bad Wi-Fi
+link: on the first bench run edges were read 2.3 s late and 2247 of 2799
+were lost from a 256-event kernel queue) no longer holds it up; a full
+queue drops edges (`publish_dropped`, logged once, and a gap in the
+counter). Its `/diagnostics` entry `gpio_edges: 27` counts the edges
+published (`edges`, `filtered_on`, `filtered_off`, `imprecise_on`,
+`imprecise_off`, `published`), the kernel's events (`raw_events`,
+`rising`, `falling`, `glitches_suppressed`, `unpaired`, `lost`), how long
+after the kernel's stamp they were read (`latency_*_us`, sub-ms; it does
+not move the stamp) and how long they then waited to be published
+(`publish_latency_*_us`, `publish_queue`, `publish_dropped`); silence is
+OK, since edges are human paced. Leave `debounce_us` 0: with it the kernel
+stamps an edge when its debounce period ends, so every edge goes out
+imprecise (`status` 1) and `camera_led_calib` ignores it. In the tests the
+node's edges, fed through a fake kernel, give `camera_led_calib` the
+simulated camera's delay within 20 µs.
+
+**A glitchy line (dips while held).** On the bench (2026-12-05) the
+module's output was high while touched but dipped low for a few µs every
+~2.4 ms (~410 Hz), and the kernel, which names an edge from the level its
+threaded handler reads after the dip is over, reported almost every dip
+as a *rising* event: one 4.6 s touch gave 1878 rising and 3 falling
+events. `hold_us` (default 20000) handles it: the first kernel event of a
+touch goes out as the ON, with its stamp; the events after it are glitches
+(counted in `glitches_suppressed`, not published); the OFF goes out once
+no event has come for `hold_us` and the line reads inactive, stamped with
+the burst's last falling event, the release (within `hold_us` + 0.1 s of
+it). A release with no closing falling event, or an ON after events the
+kernel dropped, goes out imprecise (`status` 1), which `camera_led_calib`
+ignores. A line still active after `hold_us` of quiet is a held touch: no
+OFF. Touches of 18 ms come through; touches must be more than `hold_us`
+apart. `hold_us` 0 publishes every kernel event as it comes.
+`bear_ptp_camera.deglitch.collapse_recorded(edges, hold_us)` does the same
+offline to a recording made without it (a list of (stamp ns, rising)).
+To clean the line itself:
+
+- a short common ground between the module and the Pi (GND next to the
+  signal, pin 14 beside pin 13), not a long shared return;
+- 100 nF across the module's supply (VCC to GND, at the module);
+- drive a bright LED through a transistor (an NPN or a logic-level MOSFET,
+  base or gate from OUT through ~1 kΩ) rather than straight from the
+  module's output (the LED's current through the module is a likely
+  source of the dips);
+- optionally an RC at GPIO27 (1 kΩ in series, 10 nF to GND at the pin),
+  which delays both edges by ~10 µs (roughly, not exactly, the same for
+  ON and OFF: the pin's rising and falling thresholds differ).
+
+**Wiring on the Pi.**
+
+```
+module VCC ── Pi 3V3 (pin 1 or 17; never 5 V: the Pi's GPIOs are not 5 V tolerant)
+module GND ── Pi GND (pin 14) ── LED cathode
+module OUT ── Pi GPIO27 (pin 13)
+          └── 330 Ω to 1 kΩ ── LED anode
+```
+
+The module's own LED is too small and dim to film. As for the LED
+calibration, aim the separate LED at a white card that fills the view, or
+put it behind a paper diffuser over the lens. The edges must land on rows
+spanning at least a quarter of the image. The line is requested with a
+pull-down (`bias`), so an unconnected pin reads released; for a sensor
+that is active low set `active_low: true` (the kernel then inverts levels
+and edge ids, and `values[0]` 1 still means touched). In the container the
+GPIO chip needs its device-cgroup rule (`docker/compose.yaml`, as for
+`led_sync`). Another line: `gpio_line:=<BCM number>` and
+`edge_stream:=touch:0:<that number>`.
+
+**Running it.** On the Pi that owns the camera, with no other process
+holding the camera (stop the `camera` service), from `bear_ptp_ros/docker`
+(the CSV lands in `bear_ptp_ros/touch_calib.csv`, owned by root):
+
+```bash
+docker compose run --rm bear_ptp ros2 launch bear_ptp_bringup camera_touch_calib.launch.py \
+    device:=/dev/v4l/by-path/<the camera's USB port>-video-index0 \
+    csv_path:=/ws/bear_ptp_ros/touch_calib.csv
+```
+
+The launch starts `uvc_camera` (manual `exposure_us` 1000), `gpio_edges` on
+`gpio_line` 27, and `camera_led_calib` with `edges_topic` `/touch/edges`,
+`edge_stream` `touch:0:27` and `edges_qos_depth` 1000. `min_edges` stays
+20 (a touch is two edges, so ten touches that measure), and the launch
+argument changes it. For a Pico's edges instead, run the mesh bridge
+(`mesh.launch.py` or `mesh_station.launch.py`) or `direct_imu` as usual
+(on either host: the edges carry their own stamps) and pass
+`gpio_edges:=false edges_topic:=/bear_ptp/samples edge_stream:=bear_ptp:2:131`
+(or `edges_topic:=/direct_imu/samples edge_stream:=direct_imu:0:131`; the
+firmware side is in the Bear_PTP README, "Touch edges on GP27": wiring to
+GP27, pin 32, and the opt-in driver, e.g.
+`-DBEAR_SENSORS_NODE2="mpu6050;touch"`). Samples of other streams on the
+topic (the IMUs, 500+ a second) are counted (`other_streams` in
+`/diagnostics`) and otherwise ignored.
+
+1. Wait for "the camera's frame fit has settled" in the log, 130 s or more
+   after the start. Edges before it are counted in `edges_before_fit` and
+   left out.
+2. Touch the pad and hold it 0.4 s or more, release, and pause 0.4 s or
+   more. Repeat at an uneven pace, so the edges fall on different rows, and
+   keep the hand out of the camera's view. Each edge must stand alone in
+   its ±`max_lag_ms` window (150 ms) with steady light. An edge within
+   2 × `max_lag_ms` (300 ms) of the one before spoils both (skipped as
+   "unsteady light"). Such edges are counted in `edges_too_close`, and the
+   log line says "N edges came within 300 ms (2 x max_lag_ms) of the edge
+   before, which skips both as unsteady: hold each touch at least ~300 ms
+   and pause as long between touches". A hand in view, or auto exposure,
+   gives "unsteady light" and "poor fit" too.
+3. Read the log every 5 s. With `gpio_edges`' edges (clock 5) and the
+   frames (5) on one clock, the result line is the LED calibration's,
+   with the `delay_us` advice, and `/camera/alignment` carries the lag with
+   reference `touch:0:27`. With a Pico's edges on the mesh's clock (1 or
+   2) the node says once, at info level, that this is the end-to-end
+   check, and the line reads "End to end against the IMUs' clock: the
+   camera's frames are stamped L us late (measured delay D us, delay_us
+   now U)". It does **not** say to put D in `delay_us`: take `delay_us`
+   from the LED calibration (or the Pi GPIO touch check). With that already
+   in camera.yaml, the lag left here is the camera host's offset from the
+   mesh plus the calibration's residual (`journalctl -u bear-mesh-time` on
+   the camera's host shows "mesh − host", the same offset with the
+   opposite sign: a host ahead of the mesh makes the lag positive). The row
+   time and `readout_us` do not depend on the clock and are advised as in
+   the LED calibration. `camera_led_calib: calibration` stays OK, with the
+   message "end to end, frames +L us late against the edges' clock (the
+   mesh's) ...". Its `clocks` value reads "edges 2, camera 5: the mesh's
+   and its host's realtime clock: the lag is end to end, the camera's
+   delay error plus that host's offset from the mesh".
+
+**Recording with the IMUs.** To see how IMU samples line up with frames
+in a recording, run `gpio_edges` alone next to the camera, on the camera's
+Pi, and record `/touch/edges` with the camera and the IMUs:
+
+```bash
+docker compose run --rm bear_ptp ros2 launch bear_ptp_bringup touch_edges.launch.py
+```
+
+(`gpio_line:=` and `gpio_chip:=` as above; `gpio_chip:=fake` is a dry run
+with no hardware.) Do not run it beside `camera_touch_calib.launch.py`,
+which starts its own: the second finds the line busy and says who holds
+it. Each tap is then a bump in the IMUs' |a|, an edge stamped on the
+camera's clock, and the LED in the frames, so the review shows the
+camera's host against the mesh (the edges and frames share a clock; the
+IMUs are stamped on the mesh's) plus the IMUs' own response to the tap.
+
+Edges from a direct IMU stamped through a mesh child of its own (clock 4,
+`mesh_clock_port`) are on two clocks for certain, as in the tap test: a
+warning once, WARN in `/diagnostics`, and the line says not to fold the
+lag into `delay_us`. A direct IMU without a mesh clock (clock 3) on the
+camera's host is the camera's own clock: the line is the LED calibration's,
+with the `delay_us` advice, and differs from it only by the error of the
+direct IMU's PING fit.
+
+The edge counter in `values[1]` steps by one per edge. A bigger step means
+edges that never arrived: for `gpio_edges` the kernel's queue
+(`event_buffer`, 1024) was full or its publish queue overflowed; for a Pico the board dropped them on a
+full queue, saw a glitch it did not send, or the radio lost them. These
+are counted in `edges_lost` and added to the log line. A step back by
+half the counter's range or more is a restarted board (or a restarted
+`gpio_edges`) and is not counted. With `edge_stream` empty (`led_sync`)
+the counter is not read. Neither `gpio_edges` nor the bridges WARN while
+nobody touches the pad: the firmware announces the stream as self-paced
+(`period_us` 0), so `direct_imu: report 0x83` reads "self-paced: no
+samples in the last window", and a mesh node whose only streams are
+self-paced reads "self-paced streams only".
+
+The viewers mark the edges too. Record the camera with the edges' topic
+and `camera_review` (`--edges`, default `auto`: every recorded stream with
+report 131 or source `touch`, so `touch:0:27`; `led_sync:0:0` or any other
+stream when named; `none`) draws each edge on the time plot in green
+(solid on, dotted off), draws its row across the frame it falls on, lists
+the edges in `edges.csv` with the rows they light partly, and goes edge to
+edge with E / Shift+E or ] / [. It opens without an accelerometer when
+there are edges. `live_plot` (`show_edges`; add `/touch/edges` to its
+`inputs`) and `overlay` (`--no-edges` to leave them out) draw them as
+vertical lines across the |a| panel.
+
+How the three relate: the LED calibration (`led_sync`) gives `delay_us`
+and `readout_us`, on one clock, to tens of µs. The touch check on the
+Pi's GPIO27 measures the same on the same clock, from a pad on the rig.
+On a Pico's GP27 it uses the same method against the IMUs' clock, so it
+checks the whole chain: the camera's delay and the camera host's place on
+the mesh. Its edge stamps add the interrupt's latency (µs), and on the
+mesh its sync error (tens of µs). The tap test checks the same chain with
+no extra hardware, but reads late by the camera's detection delay (a few
+ms).
+
 ### The tap test (a check)
 
 `camera_tap_calib` measures how late the camera's stamps are against an
@@ -1861,11 +2098,16 @@ the node.
 
 `src/bear_ptp_bringup/config/camera.yaml` sets every one, with a comment
 on what it does; the yaml uses the defaults below. The launch files lay
-their arguments on top: `device` (all three); `exposure_us` (default 1000,
-manual), `gpio_line` and `csv_path` (`camera_led_calib.launch.py`);
-`exposure_us` (default 2000, manual; 0 = auto, not recommended), `inputs`,
-`reference`, `inputs_reliable` and `csv_path`
-(`camera_tap_calib.launch.py`).
+their arguments on top: `device` (all four camera launches); `exposure_us`
+(default 1000, manual), `gpio_line` and `csv_path`
+(`camera_led_calib.launch.py`); `exposure_us` (default 1000, manual),
+`gpio_edges` (default true: start `gpio_edges`), `gpio_line` (27),
+`edge_stream` (default `touch:0:27`), `edges_topic` (default
+`/touch/edges`), `min_edges` (20) and `csv_path`, and `edges_qos_depth`
+1000 fixed (`camera_touch_calib.launch.py`); `gpio_line` (27) and, when
+given, `gpio_chip` (`touch_edges.launch.py`); `exposure_us` (default 2000, manual;
+0 = auto, not recommended), `inputs`, `reference`, `inputs_reliable` and
+`csv_path` (`camera_tap_calib.launch.py`).
 
 Every parameter of every node here is read once, at start, and declared
 read-only: `ros2 param set` is refused ("Trying to set a read-only
@@ -1899,7 +2141,17 @@ launch arguments and restart the node.
 | | `max_span_us` | 50 | edges whose clock bracket is wider go out imprecise (`status` 1) |
 | | `topic`, `frame_id`, `qos_depth`, `reliable` | `/led_sync/edges`, `led_sync`, 100, true | the edges' SensorSamples |
 | | `seed` | 0 | seed of the random intervals; 0 = a new one each run |
+| `gpio_edges` | `gpio_chip` | `""` | as `led_sync`'s: empty = the header chip by label; `/dev/gpiochipN`; `fake` = no hardware (no edges) |
+| | `gpio_line`, `active_low` | 27, false | the touch sensor's line (BCM number: 27 = pin 13); true when it is active (touched) low: levels and edge ids are then inverted by the kernel |
+| | `bias` | `pull_down` | the pin's pull: `pull_down`, `pull_up`, `disabled`, `as_is` (left as it is) |
+| | `debounce_us` | 0 | kernel debounce; > 0 stamps each edge when the period ends, so every edge goes out imprecise (`status` 1) |
+| | `hold_us` | 20000 | deglitch: one ON per touch (stamp of its first kernel event) and one OFF (stamp of its last falling event), sent once no event came for `hold_us` and the line reads inactive; the events between are counted (`glitches_suppressed`), not published; 0 = every kernel event, raw |
+| | `event_buffer` | 1024 | events the kernel queues before it drops the oldest (0 = its default, 16; 1024 is its maximum); drops are counted in `lost` (and with `hold_us` 0 show as gaps in the counter) |
+| | `topic`, `frame_id`, `source`, `report`, `label` | `/touch/edges`, `touch`, `touch`, -1, `Touch` | the edges' SensorSamples, stream `<source>:0:<report>`; `report` -1 = `gpio_line` |
+| | `qos_depth`, `reliable` | 100, true | the edges' publisher |
 | `camera_led_calib` | `image_topic`, `timing_topic`, `edges_topic`, `alignment_topic` | `/camera/image_raw`, `/camera/frame_timing`, `/led_sync/edges`, `/camera/alignment` | inputs (images best effort, the rest reliable) and the result |
+| | `edge_stream` | `""` | the edges' stream on `edges_topic`, `<source>:<node>:<report>` (`bear_ptp:2:131`: node 2's touch edges); other streams there are counted (`other_streams`) and ignored, and `values[1]` is read as the edge counter (`edges_lost`); `""` = every sample on `edges_topic` is an edge (`led_sync`) |
+| | `edges_qos_depth` | 100 | queue depth of the reliable edges subscription; 1000 for `/bear_ptp/samples`, which carries the IMUs too |
 | | `reduce`, `gamma` | 1, 2.2 | JPEG decode scale (1, 2, 4, 8; use 2 on a Pi 4 if `decode_dropped` grows); the encoding exponent undone before rows are compared |
 | | `min_edges` | 20 | measured edges (after the fit has settled) before the result is valid |
 | | `max_lag_ms` | 150.0 | frames this close to an edge (by stamp + `delay_us`) are searched for it; the true delay must be within `max_lag_ms` − frame period − readout/2 (~100 ms at 150, 1080p30); edges past it are skipped "at the window edge" |
@@ -2064,6 +2316,14 @@ launch arguments and restart the node.
   through a mesh child of its own (`mesh_clock_port`) is on another clock;
   use `bear-mesh-time.service` on a camera host
   ([Camera](#camera-uvc-on-the-same-clock)).
+- **The touch check on a Pico is not a `delay_us` calibration.** Against
+  edges on the mesh's clock the lag includes the camera host's offset from
+  the mesh, which moves with that host's clock discipline; folding it into
+  `delay_us` would hold only while the offset stays. Take `delay_us` from
+  the LED calibration (or the touch check on the camera Pi's GPIO27, on the
+  camera's clock) and use the Pico's touch check to see what is left. Both
+  need human-paced touches held and paused 2 × `max_lag_ms` or more, and
+  have not run on hardware yet (2026-12-05).
 - **A constant delay is assumed.** If the camera does not take the same time
   for every frame (it buffers some and not others), no single `delay_us`
   fits; the LED calibration's rms shows it.

@@ -445,6 +445,94 @@ def test_direct_imu_publishes_samples_and_imu(context):
         h.close()
 
 
+def statuses_at(node, mono_us):
+    with node.lock:
+        return {st.name: st for st in node.diagnostics(mono_us)}
+
+
+def test_direct_imu_self_paced_report_does_not_warn_when_silent(context):
+    # The touch edges of GP27 (report 0x83) come only when the sensor is
+    # touched or released, and the caps line says so (period_us 0): a
+    # second without one is no fault. The accelerometer, 400 Hz announced,
+    # still WARNs when silent; so does a report not yet announced.
+    node = DirectImu(link_factory=Factory(), context=context)
+    try:
+        node.handle_event(ev(DirectCapsEvent, 0, caps=parse_direct_caps(json.dumps({
+            "caps": True, "direct": True, "report": 0x83, "unit": "", "scale": 1.0,
+            "period_us": 0, "label": "Touch edge"}))))
+        node.handle_event(ev(DirectCapsEvent, 1, caps=parse_direct_caps(json.dumps({
+            "caps": True, "direct": True, "report": 0x01, "unit": "m/s^2", "scale": 1 / 256,
+            "period_us": 2500, "label": "accel"}))))
+        for i, (report, v) in enumerate(((0x83, [1, 1]), (0x01, [0, 0, 2511]),
+                                         (0x42, [7]), (0x83, [0, 2]))):
+            node.handle_event(ev(DirectSampleEvent, 2 + i,
+                                 sample=direct_sample(20 + i, report, 9_000_000 + i, v),
+                                 stamp_unix_us=T0 + i))
+        assert node.published == 4
+        now = time.monotonic_ns() // 1000
+        first = statuses_at(node, now + 1_000_000)
+        touch = first["direct_imu: report 0x83"]
+        assert touch.level == DiagnosticStatus.OK and values(touch)["samples"] == "2"
+        silent = statuses_at(node, now + 2_000_000)
+        touch = silent["direct_imu: report 0x83"]
+        assert touch.level == DiagnosticStatus.OK, touch.message
+        assert touch.message == "self-paced: no samples in the last window, 2 in all"
+        tv = values(touch)
+        assert tv["self_paced"] == "true" and tv["nominal_hz"] == "-"
+        accel = silent["direct_imu: report 0x01"]
+        assert accel.level == DiagnosticStatus.WARN
+        assert accel.message == "no samples in the last window"
+        assert values(accel)["self_paced"] == "false"
+        unknown = silent["direct_imu: report 0x42"]
+        assert unknown.level == DiagnosticStatus.WARN and values(unknown)["self_paced"] == "false"
+    finally:
+        node.close()
+        node.destroy_node()
+
+
+def test_mesh_bridge_node_with_only_self_paced_streams_does_not_warn_when_silent(context):
+    # Node 5 has only the touch sensor (report 0x83, announced self-paced):
+    # silent between touches, and that is fine. Node 2 has an IMU too, so
+    # a silent second there still WARNs.
+    bridge = MeshBridge(link_factory=Factory(), context=context)
+    try:
+        for i, (node, report, period) in enumerate(((5, 0x83, 0), (2, 0x83, 0),
+                                                    (2, 0x80, 2000))):
+            bridge.handle_event(ev(CapsEvent, i, caps=parse_caps(json.dumps({
+                "caps": True, "node": node, "addr": 4, "report": report, "unit": "",
+                "scale": 1.0, "period_us": period, "label": "stream %d" % i}))))
+        for i, (node, report, v) in enumerate(((5, 0x83, [1, 1]), (2, 0x83, [1, 1]),
+                                               (2, 0x80, [0, 0, 8192]))):
+            bridge.handle_event(ev(DataEvent, 5 + i, frame=data_line(node, report, i + 1,
+                                                                     T0 + i, v)))
+        assert bridge.published == 3
+        now = time.monotonic_ns() // 1000
+        statuses_at(bridge, now + 1_000_000)
+        silent = statuses_at(bridge, now + 2_000_000)
+        touch_only = silent["mesh_bridge: node 5"]
+        assert touch_only.level == DiagnosticStatus.OK, touch_only.message
+        assert touch_only.message == "self-paced streams only: no frames in the last window"
+        assert values(touch_only)["frames"] == "1"
+        both = silent["mesh_bridge: node 2"]
+        assert both.level == DiagnosticStatus.WARN
+        assert both.message == "no frames in the last window"
+        # Node 6 announced an IMU that never sent a frame, and the touch
+        # sensor that did: the IMU's silence is still a fault.
+        for i, (report, period) in enumerate(((0x80, 2000), (0x83, 0))):
+            bridge.handle_event(ev(CapsEvent, 10 + i, caps=parse_caps(json.dumps({
+                "caps": True, "node": 6, "addr": 5, "report": report, "unit": "",
+                "scale": 1.0, "period_us": period, "label": "node 6 stream %d" % i}))))
+        bridge.handle_event(ev(DataEvent, 12, frame=data_line(6, 0x83, 1, T0 + 9, [1, 1])))
+        now = time.monotonic_ns() // 1000
+        statuses_at(bridge, now + 1_000_000)
+        dead_imu = statuses_at(bridge, now + 2_000_000)["mesh_bridge: node 6"]
+        assert dead_imu.level == DiagnosticStatus.WARN
+        assert dead_imu.message == "no frames in the last window"
+    finally:
+        bridge.close()
+        bridge.destroy_node()
+
+
 def test_direct_imu_clock_not_ready_warns(context):
     node = DirectImu(link_factory=Factory(), context=context)
     try:

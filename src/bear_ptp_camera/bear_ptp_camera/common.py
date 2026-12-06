@@ -1,5 +1,5 @@
 """What the camera package's nodes share under ROS: parameters, QoS,
-diagnostics and main().
+diagnostics, stream ids, which clock a stamp is on, and main().
 
 These are small copies of bear_ptp_bridge.common's helpers rather than
 imports of it: that module needs bear_ptp_host (the boards' serial
@@ -18,12 +18,81 @@ from rclpy.exceptions import ParameterException
 from rclpy.executors import ExternalShutdownException
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 
+from bear_ptp_msgs.msg import SensorSample
+
 from .timing import us_to_time_fields
 
 OK = DiagnosticStatus.OK
 WARN = DiagnosticStatus.WARN
 ERROR = DiagnosticStatus.ERROR
 DIAGNOSTICS_PERIOD_S = 1.0
+
+
+# SensorSample.CLOCK_* by the clock a stamp is on: the mesh's (a mesh child,
+# or a direct device mapped through a mesh child of its own), or the
+# realtime clock of the host that owns the device (the camera's, always).
+MESH_CLOCKS = (SensorSample.CLOCK_MESH_SYNCED, SensorSample.CLOCK_MESH_CONVERGED,
+               SensorSample.CLOCK_MESH_FIT)
+HOST_CLOCKS = (SensorSample.CLOCK_HOST_FIT, SensorSample.CLOCK_HOST)
+# clock_kind's answer in words, for log lines.
+CLOCK_KIND_NAMES = {"mesh": "the mesh's", "host": "its host's realtime clock"}
+
+
+def stream_id(source, node, report):
+    """The stitcher's stream id: "<source>:<node>:<report>"."""
+    return "%s:%d:%d" % (source, int(node), int(report))
+
+
+def parse_stream_id(name, text):
+    """A stream id parameter ("<source>:<node>:<report>", e.g.
+    "bear_ptp:2:131") in the form stream_id writes it, or ValueError naming
+    the parameter: a non-empty source, node and report whole numbers
+    0..255 (SensorSample's uint8 fields)."""
+    parts = str(text).strip().split(":")
+    try:
+        if len(parts) != 3 or not parts[0]:
+            raise ValueError
+        node, report = int(parts[1]), int(parts[2])
+        if not (0 <= node <= 255 and 0 <= report <= 255):
+            raise ValueError
+    except ValueError:
+        raise ValueError("parameter %s: %r is not a stream id <source>:<node>:<report> "
+                         "(node and report 0..255), e.g. \"bear_ptp:2:131\"" % (
+                             name, text)) from None
+    return stream_id(parts[0], node, report)
+
+
+def clock_kind(clock):
+    """"mesh" or "host" for a SensorSample.CLOCK_* value (the clock its
+    stamps are on), None for CLOCK_UNKNOWN, anything else, or None."""
+    if clock in MESH_CLOCKS:
+        return "mesh"
+    if clock in HOST_CLOCKS:
+        return "host"
+    return None
+
+
+def clocks_differ(imu_clock, camera_clock):
+    """Whether the IMU's stamps (SensorSample.clock) and the camera's
+    (FrameTiming.clock) are on different kinds of clock: one on the mesh's,
+    the other on a host's realtime clock, which agree only as well as that
+    host follows the mesh. Unknown (None, CLOCK_UNKNOWN) is not different.
+    Two host clocks are taken as one: on one host they are, and on two the
+    README's caveat about the hosts' offset applies."""
+    imu, camera = clock_kind(imu_clock), clock_kind(camera_clock)
+    return imu is not None and camera is not None and imu != camera
+
+
+def clocks_certainly_differ(imu_clock, camera_clock):
+    """Whether the IMU's stamps are on another clock than the camera's for
+    certain: the IMU on CLOCK_MESH_FIT (direct_imu's mesh_clock_port, a mesh
+    child of the IMU node's own, which leaves the system clock alone and
+    cannot share the child's port with bear-mesh-time.service), the camera
+    on a host's realtime clock (FrameTiming.clock is CLOCK_HOST). A mesh
+    child IMU (CLOCK_MESH_SYNCED, _CONVERGED) against the camera is not: the
+    camera host's clock is on the mesh too when bear-mesh-time.service runs
+    there, which nothing in the messages tells."""
+    return imu_clock == SensorSample.CLOCK_MESH_FIT and clock_kind(camera_clock) == "host"
 
 
 class SimTimeRefused(RuntimeError):

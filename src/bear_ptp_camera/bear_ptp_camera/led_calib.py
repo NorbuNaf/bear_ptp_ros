@@ -1,4 +1,9 @@
-"""Node camera_led_calib: the camera's delay and row time from an LED blinked by led_sync.
+"""Node camera_led_calib: the camera's delay and row time from an LED's edges.
+
+The edges come from led_sync (a Pi GPIO line blinking the LED, stamped on
+the camera host's clock: the calibration of delay_us), or from a touch
+sensor that lights the LED and is wired to a Pico's GP27 (report 0x83,
+stamped on the IMUs' clock: the end-to-end check, "Which clock" below).
 
 Point the camera at the LED (close enough that it lights a good part of the
 view: the analysis normalises row by row, so it need not fill it), fix the
@@ -15,7 +20,18 @@ What it listens to
 ------------------
 image_topic + "/compressed" (CompressedImage, best effort: it hears a
 reliable publisher too), timing_topic (FrameTiming, reliable) and
-edges_topic (led_sync's SensorSample per edge, reliable). An image and its
+edges_topic (one SensorSample per edge, reliable, edges_qos_depth deep).
+edge_stream "" takes every SensorSample on edges_topic as an edge (led_sync's
+topic carries nothing else); "<source>:<node>:<report>" takes that stream's
+samples only, e.g. "bear_ptp:2:131" for the touch edges of mesh node 2 on
+/bear_ptp/samples, and counts the rest by stream (other_streams in the
+diagnostics) before anything else is done with them: that topic carries
+every IMU sample of the mesh too (500+ a second, hence edges_qos_depth 1000
+in camera_touch_calib.launch.py). An edge is values[0] > 0.5 for a rising
+one (the level after it) and status 0 for a precise one; with edge_stream
+set, values[1], when there, is the stream's 16-bit edge counter (the
+firmware's touch driver counts every edge it saw), and a jump of more than
+one is counted as edges_lost. An image and its
 FrameTiming carry the same header, so they are paired by their exact stamp;
 an image whose FrameTiming never comes (or the reverse) is dropped and
 counted. The FrameTiming gives what the analysis needs that the image does
@@ -80,20 +96,48 @@ is the remedy.
 What it publishes
 -----------------
 Every report_period_s, a bear_ptp_msgs/AlignmentEstimate on alignment_topic:
-reference = the LED's stream ("led_sync:0:0"), other = "camera:<frame_id>",
+reference = the edges' stream (edge_stream when set, else the last edge's:
+"led_sync:0:0"), other = "camera:<frame_id>",
 lag_us = how late the camera's stamps are against the LED (the measured
 delay minus the delay the camera node used: > 0 means late, and setting
 delay_us to the measured delay makes it ~0), correlation = R^2 of the
 row-time line, window_s = the span of the edges measured, reference_samples
 = precise edges taken, other_samples = edges measured in frames, valid. And
-a log line: the delay_us to put in camera.yaml, how late the stamps are
-now, the row time and the readout_us to put there, rising and falling
-apart, the fit's rms, and the edges skipped by reason. /diagnostics at 1 Hz: "camera_led_calib:
+a log line: the delay_us to put in camera.yaml (edges on the mesh's clock:
+how late the frames are end to end instead, "Which clock"), how late the
+stamps are now, the row time and the readout_us to put there, rising and
+falling apart, the fit's rms, the edges skipped by reason, and the edges
+that came within 2 max_lag_ms of the one before (edges_too_close: both are
+then skipped as unsteady, so touches must be held and paused that long) or
+were lost on the way (edges_lost). /diagnostics at 1 Hz: "camera_led_calib:
 calibration". csv_path, if set, gets one line per measured edge.
 
-The LED's edges and the frames must be stamped on the same clock: run
-led_sync on the host that owns the camera (or on one chrony keeps within a
-few microseconds of it, and then the measured delay includes their offset).
+Which clock
+-----------
+The analysis measures the frames against the edges' stamps, so the result
+is the camera's delay only when both are on one clock. led_sync stamps on
+its host's realtime clock (SensorSample.clock CLOCK_HOST, 5): run it on the
+host that owns the camera (FrameTiming.clock CLOCK_HOST), and the measured
+delay is what delay_us should be. Touch edges come stamped on the mesh's
+clock (a mesh child: clock 1 or 2; a direct IMU mapped through a mesh child
+of its own, direct_imu's mesh_clock_port: 4), the IMUs' clock: the lag is
+then end to end, the camera's delay error plus how far the camera host's
+clock is from the mesh (host - mesh: a host ahead of the mesh makes the lag
+positive; bear-mesh-time logs "mesh - host", the opposite sign), which is
+what a recording's camera-vs-IMU alignment
+is and what the LED calibration cannot see. The node says so (once at info
+level, in the "clocks" diagnostics value, and in the result line, which
+then does not tell to put the delay in delay_us: that comes from led_sync's
+calibration; with it in camera.yaml the lag left here is the host's offset
+from the mesh plus the calibration's residual). Clock 4 against the camera
+is two clocks for certain (the child's port cannot also serve
+bear-mesh-time.service): a warning once and WARN in the diagnostics, as
+camera_tap_calib does. Touch edges from a direct IMU without a mesh clock
+(clock 3, its host's realtime clock through the PING fit) count as the
+camera's own clock, as in camera_tap_calib: on the camera's host they are,
+and the result is then a delay_us like led_sync's (plus the fit's error).
+The row time and readout_us do not depend on the clock and are advised
+either way.
 """
 
 import array
@@ -114,8 +158,10 @@ from sensor_msgs.msg import CompressedImage
 from bear_ptp_msgs.msg import AlignmentEstimate, FrameTiming, SensorSample
 
 from . import jpeg
-from .common import (DIAGNOSTICS_PERIOD_S, OK, WARN, declare_number, declare_string, qos,
-                     refuse_sim_time, run, set_stamp, status, system_clock)
+from .common import (CLOCK_KIND_NAMES, DIAGNOSTICS_PERIOD_S, OK, WARN, clock_kind,
+                     clocks_certainly_differ, clocks_differ, declare_number, declare_string,
+                     parse_stream_id, qos, refuse_sim_time, run, set_stamp, status, stream_id,
+                     system_clock)
 from .led_analysis import FIT_RESTARTED, Edge, FitWatch, FrameRows, LedCalibrator
 from .timing import time_fields_to_us
 
@@ -124,9 +170,14 @@ DIAG = "camera_led_calib: calibration"
 DEFAULT_REFERENCE = "led_sync:0:0"   # led_sync's stream id, until an edge says otherwise
 REDUCES = (1, 2, 4, 8)
 STATUS_PRECISE = 0                   # led_sync's SensorSample.status for a tight bracket
+# With edge_stream set, values[1] is the stream's edge counter: 16 bits,
+# wrapping. A step back by half its range or more is a restart, not a loss.
+EDGE_COUNTER_MOD = 1 << 16
 
 # QoS: images as the calibration tools take them (best effort hears either
 # kind of publisher); timing and edges reliable, deep enough for a second.
+# EDGES_QOS_DEPTH is edges_qos_depth's default (led_sync's topic carries
+# edges only; /bear_ptp/samples carries the IMUs too and wants 1000).
 IMAGE_QOS_DEPTH = 10
 TIMING_QOS_DEPTH = 100
 EDGES_QOS_DEPTH = 100
@@ -210,6 +261,13 @@ class LedCalib(Node):
                                           "is appended")
         self.timing_topic = declare_string(self, "timing_topic", "/camera/frame_timing")
         self.edges_topic = declare_string(self, "edges_topic", "/led_sync/edges")
+        self.edge_stream = declare_string(self, "edge_stream", "",
+                                          "the edges' stream id <source>:<node>:<report> on "
+                                          "edges_topic (e.g. bear_ptp:2:131, a touch sensor "
+                                          "on GP27); \"\" = every sample on it is an edge").strip()
+        self.edges_qos_depth = declare_number(self, "edges_qos_depth", EDGES_QOS_DEPTH, int,
+                                              "edges_topic's queue depth (reliable); 1000 for "
+                                              "a topic that carries IMU samples too")
         self.alignment_topic = declare_string(self, "alignment_topic", "/camera/alignment")
         self.reduce = declare_number(self, "reduce", 1, int,
                                      "decode scale: 1, 2, 4 or 8 (each decoded row spans that "
@@ -255,9 +313,12 @@ class LedCalib(Node):
                  math.isfinite(self.report_period_s) and self.report_period_s > 0, "> 0"),
                 ("ring_s", self.ring_s, math.isfinite(self.ring_s) and self.ring_s >= 0, ">= 0"),
                 ("settle_s", self.settle_s,
-                 math.isfinite(self.settle_s) and self.settle_s >= 0, ">= 0")):
+                 math.isfinite(self.settle_s) and self.settle_s >= 0, ">= 0"),
+                ("edges_qos_depth", self.edges_qos_depth, self.edges_qos_depth >= 1, ">= 1")):
             if not ok:
                 raise ValueError("parameter %s: %r must be %s" % (name, value, need))
+        if self.edge_stream:
+            self.edge_stream = parse_stream_id("edge_stream", self.edge_stream)
         self.max_lag_us = int(round(self.max_lag_ms * 1000.0))
         self.calibrator = LedCalibrator(min_edges=self.min_edges, max_lag_us=self.max_lag_us,
                                         reject_sigma=self.reject_sigma,
@@ -276,7 +337,10 @@ class LedCalib(Node):
         self.fit = FitWatch(self.settle_s * 1e6)
         self._epoch = 0
         self.frame_id = None
-        self.reference = DEFAULT_REFERENCE
+        # edge_stream when set; else the last edge's stream, led_sync's until one comes.
+        self.reference = self.edge_stream or DEFAULT_REFERENCE
+        self._last_edge_stamp = None    # the last edge's stamp (us), for edges_too_close
+        self._last_counter = None       # the last edge's counter (values[1]), for edges_lost
 
         # Shared with the worker: everything below, under self.lock.
         self.lock = threading.Lock()
@@ -298,6 +362,12 @@ class LedCalib(Node):
         self.edges_before_fit = 0       # left out: within max_lag of an unsettled fit's frames
         self.imprecise = 0
         self.malformed = 0
+        self.edges_too_close = 0        # within 2 max_lag of the edge before (fed edges)
+        self.edges_lost = 0             # edges the stream's counter says never came
+        self.other_samples = collections.Counter()   # stream id -> samples not edge_stream's
+        self.edge_clock = None          # the edges' last SensorSample.clock
+        self.camera_clock = None        # the last FrameTiming.clock
+        self._warned = set()            # the clock messages already logged once
         self.measured = 0
         self.csv_rows = 0
         self.last_frame_us = None       # realtime clock, when the last pair completed
@@ -320,7 +390,7 @@ class LedCalib(Node):
         self.timing_sub = self._topic("timing_topic", lambda: self.create_subscription(
             FrameTiming, self.timing_topic, self.on_timing, qos(TIMING_QOS_DEPTH, True)))
         self.edges_sub = self._topic("edges_topic", lambda: self.create_subscription(
-            SensorSample, self.edges_topic, self.on_edge, qos(EDGES_QOS_DEPTH, True)))
+            SensorSample, self.edges_topic, self.on_edge, qos(self.edges_qos_depth, True)))
         self.alignment_pub = self._topic("alignment_topic", lambda: self.create_publisher(
             AlignmentEstimate, self.alignment_topic, qos(ALIGNMENT_QOS_DEPTH, True)))
         self.diag_pub = self.create_publisher(DiagnosticArray, "/diagnostics", 10)
@@ -344,11 +414,12 @@ class LedCalib(Node):
         self.diag_timer = self.create_timer(DIAGNOSTICS_PERIOD_S, self.publish_diagnostics)
 
         self.get_logger().info(
-            "LED calibration: frames %s/compressed + %s, edges %s -> %s every %.1f s; "
+            "LED calibration: frames %s/compressed + %s, edges %s%s -> %s every %.1f s; "
             "measuring once the camera's frame fit has settled (FrameTiming.fit_settled)%s, "
             "decoding frames within %.0f ms of an edge at reduce %d, gamma %.2f; valid after "
             "%d edges%s" % (
                 self.image_topic.rstrip("/"), self.timing_topic, self.edges_topic,
+                " (stream %s only)" % self.edge_stream if self.edge_stream else "",
                 self.alignment_topic, self.report_period_s, self._settle_text(),
                 self.max_lag_ms, self.reduce, self.gamma, self.min_edges,
                 "; per-edge lines to %s" % self.csv_path if self.csv_path else ""))
@@ -392,6 +463,7 @@ class LedCalib(Node):
         stamp = time_fields_to_us(msg.header.stamp.sec, msg.header.stamp.nanosec)
         with self.lock:
             self.timings += 1
+            self.camera_clock = int(msg.clock)
         if self.frame_id is None and msg.header.frame_id:
             self.frame_id = msg.header.frame_id
         # Every FrameTiming, paired or not, provisional or not, and in the
@@ -476,6 +548,13 @@ class LedCalib(Node):
             self._jobs.put(("frame", frame))
 
     def on_edge(self, msg):
+        stream = stream_id(msg.source, msg.node, msg.report)
+        if self.edge_stream and stream != self.edge_stream:
+            # Another stream on the topic (the IMUs on /bear_ptp/samples):
+            # counted, and nothing else.
+            with self.lock:
+                self.other_samples[stream] += 1
+            return
         if len(msg.values) < 1:
             with self.lock:
                 self.malformed += 1
@@ -483,9 +562,18 @@ class LedCalib(Node):
         stamp = time_fields_to_us(msg.header.stamp.sec, msg.header.stamp.nanosec)
         precise = int(msg.status) == STATUS_PRECISE
         edge = Edge(stamp, float(msg.values[0]) > 0.5, precise)
-        self.reference = "%s:%d:%d" % (msg.source, msg.node, msg.report)
+        self.reference = self.edge_stream or stream
+        counter = edge_counter(msg.values) if self.edge_stream else None
         with self.lock:
             self.edges += 1
+            self.edge_clock = int(msg.clock)
+            if counter is not None:
+                if self._last_counter is not None:
+                    jump = (counter - self._last_counter) % EDGE_COUNTER_MOD
+                    if 1 < jump < EDGE_COUNTER_MOD // 2:
+                        self.edges_lost += jump - 1
+                self._last_counter = counter
+            previous, self._last_edge_stamp = self._last_edge_stamp, stamp
             if not precise:
                 self.imprecise += 1
             self.last_edge_us = self.now_us()
@@ -494,6 +582,12 @@ class LedCalib(Node):
                 # the calibrator, whose counts then speak of settled frames only.
                 self.edges_before_fit += 1
                 return
+            # Two edges this close share frames of each other's +-max_lag
+            # window once the camera's delay is added, and the analysis
+            # then skips both as unsteady (a touch released too soon, or
+            # touched again too soon).
+            if previous is not None and abs(stamp - previous) < 2 * self.max_lag_us:
+                self.edges_too_close += 1
         if precise:
             self._edge_times.append(stamp)
             # Frames already in that this edge needs, oldest first, ahead of
@@ -608,6 +702,18 @@ class LedCalib(Node):
         with self.lock:
             result, _ = self._result()
             self.last_result = result
+            edge_clock, camera_clock = self.edge_clock, self.camera_clock
+            warn = []
+            if clocks_certainly_differ(edge_clock, camera_clock):
+                warn = ["certain"]
+            elif clocks_differ(edge_clock, camera_clock):
+                warn = ["end_to_end"]
+            warn = [key for key in warn if key not in self._warned]
+            self._warned.update(warn)
+        if "certain" in warn:
+            self.get_logger().warn(self._clocks_warning(edge_clock, camera_clock))
+        if "end_to_end" in warn:
+            self.get_logger().info(self._end_to_end_text(edge_clock, camera_clock))
         msg = AlignmentEstimate()
         end_us = result["last_edge_us"] or self.now_us()
         set_stamp(msg.header.stamp, end_us)
@@ -633,11 +739,16 @@ class LedCalib(Node):
         """The log line for a result."""
         skipped = ", ".join("%s %d" % (reason, count)
                             for reason, count in sorted(result["skipped"].items())) or "none"
+        with self.lock:
+            notes = self._edge_notes()
+            edge_clock, camera_clock = self.edge_clock, self.camera_clock
         if result["delay_us"] is None:
-            return "%s vs %s: %s; %d frames, %d edges so far; skipped: %s" % (
+            return "%s vs %s: %s; %d frames, %d edges so far; skipped: %s%s" % (
                 self.other(), self.reference, result["reason"], self.frames, self.edges,
-                skipped)
+                skipped, notes)
         lag = result["lag_us"]
+        if clocks_differ(edge_clock, camera_clock):
+            return self._describe_end_to_end(result, skipped, notes, edge_clock, camera_clock)
         # The camera node's parameters are read-only (common.descriptor):
         # a value takes effect from the config at its next start.
         line = (
@@ -659,8 +770,124 @@ class LedCalib(Node):
                 result["n_rising"], result["n_falling"], result["outliers"],
                 "%.0f%s" % (result["exposure_us"],
                             "" if result["exposure_known"] else " (guessed)"),
-                result["measured_exposure_us"], skipped))
+                result["measured_exposure_us"], skipped)) + notes
         return line
+
+    def _describe_end_to_end(self, result, skipped, notes, edge_clock, camera_clock):
+        """The log line for a result whose edges are on the mesh's clock and
+        frames on the camera host's (clocks_differ): how late the frames are
+        against the IMUs' clock, end to end. Not a delay_us to put in
+        camera.yaml: the lag includes the host's offset from the mesh, and
+        delay_us comes from the LED calibration (one clock). The row time
+        and readout_us do not depend on the clock."""
+        lag = result["lag_us"]
+        if clocks_certainly_differ(edge_clock, camera_clock):
+            why = (
+                "two clocks for certain (direct_imu's mesh_clock_port leaves the system clock "
+                "alone), so this lag includes how far apart they are: do NOT fold it into "
+                "delay_us; take delay_us from the LED calibration (led_sync, one clock) and "
+                "keep the camera host's system clock on the mesh (bear-mesh-time.service, and "
+                "mesh_clock_port empty)")
+        else:
+            why = (
+                "so this lag is the camera's delay error plus that host's offset from the "
+                "mesh. Take delay_us from the LED calibration (led_sync: LED and frames on "
+                "one clock), not from here; with led_sync's delay_us already in camera.yaml, "
+                "the lag left here is the camera host's offset from the mesh plus the "
+                "calibration's residual (`journalctl -u bear-mesh-time` on the camera's host "
+                "shows \"mesh - host\", the same offset with the opposite sign: host ahead "
+                "of the mesh makes the lag positive)")
+        return (
+            "%s vs %s: %s%s. End to end against the IMUs' clock: the camera's frames are "
+            "stamped %.1f us %s (measured delay %+.1f us, delay_us now %.0f). The edges are on "
+            "the mesh's clock (SensorSample.clock %d), the frames on the camera host's "
+            "realtime clock (FrameTiming.clock %d): %s. Row time %.4f us (%s), readout %.0f "
+            "us: put readout_us: %.0f in camera.yaml (uvc_camera; the row time does not "
+            "depend on the clock). Rising %s, falling %s; rms %.1f us, R^2 %.6f; %d edges (%d "
+            "rising, %d falling, %d outliers), exposure %s us (the ramps say %.0f); skipped: "
+            "%s%s" % (
+                self.other(), self.reference,
+                "valid" if result["valid"] else "not valid yet",
+                (": " + result["reason"]) if result["reason"] else "",
+                abs(lag), "late" if lag > 0 else "early", result["delay_us"],
+                result["delay_used_us"], edge_clock, camera_clock, why,
+                result["row_time_us"],
+                "top row first" if result["row_time_us"] >= 0 else "bottom row first",
+                result["readout_us"], result["readout_us"],
+                _signed(result["rising_delay_us"]), _signed(result["falling_delay_us"]),
+                result["residual_rms_us"], result["r_squared"], result["n"],
+                result["n_rising"], result["n_falling"], result["outliers"],
+                "%.0f%s" % (result["exposure_us"],
+                            "" if result["exposure_known"] else " (guessed)"),
+                result["measured_exposure_us"], skipped, notes))
+
+    def _edge_notes(self):
+        """What the result line adds about the edges themselves: those that
+        came too close to the one before, and those lost on the way.
+        (Call under self.lock.)"""
+        notes = ""
+        if self.edges_too_close:
+            if self.edge_stream:
+                advice = ("hold each touch at least ~%.0f ms and pause as long between "
+                          "touches" % (2 * self.max_lag_ms))
+            else:
+                advice = "keep led_sync's period_s above twice max_lag_ms"
+            notes += ("; %d edges came within %.0f ms (2 x max_lag_ms) of the edge before, "
+                      "which skips both as unsteady: %s" % (
+                          self.edges_too_close, 2 * self.max_lag_ms, advice))
+        if self.edges_lost:
+            notes += ("; %d edges lost on the way (the stream's edge counter skipped them)"
+                      % self.edges_lost)
+        return notes
+
+    def _clocks_value(self):
+        """The "clocks" diagnostics value: which clock the edges and the
+        frames are stamped on and what that makes the lag; None until both
+        have been heard. (Call under self.lock.)"""
+        if self.edge_clock is None or self.camera_clock is None:
+            return None
+        pair = "edges %d, camera %d" % (self.edge_clock, self.camera_clock)
+        edges, camera = clock_kind(self.edge_clock), clock_kind(self.camera_clock)
+        if edges is None or camera is None:
+            return pair + ": unknown"
+        if clocks_certainly_differ(self.edge_clock, self.camera_clock):
+            return pair + (": two clocks (mesh_clock_port): the lag is end to end and includes "
+                           "their offset, do not fold it into delay_us")
+        if edges != camera:
+            return pair + (": %s and %s: the lag is end to end, the camera's delay error plus "
+                           "that host's offset from the mesh" % (
+                               CLOCK_KIND_NAMES[edges], CLOCK_KIND_NAMES[camera]))
+        return pair + (": both a host's realtime clock" if edges == "host"
+                       else ": both the mesh's")
+
+    def _end_to_end_text(self, edge_clock, camera_clock):
+        """The info line, once, when the edges are on the mesh's clock and
+        the frames on the camera host's (the touch check)."""
+        return (
+            "%s is stamped on the mesh's clock (SensorSample.clock %d) and the camera on its "
+            "host's realtime clock (FrameTiming.clock %d): this is the end-to-end check. The "
+            "lag measured here is how late the camera's frames are against the IMUs' clock: "
+            "the camera's delay error plus how far that host's clock is from the mesh (tens "
+            "of us with bear-mesh-time.service on the camera's host, 1.37 ms with chrony "
+            "alone over Wi-Fi on 2026-11-02). delay_us comes from the LED calibration "
+            "(led_sync, one clock), not from here; `journalctl -u bear-mesh-time` on the "
+            "camera's host shows \"mesh - host\", the same offset with the opposite sign "
+            "(host ahead of the mesh makes the lag positive)" % (
+                self.reference, edge_clock, camera_clock))
+
+    def _clocks_warning(self, edge_clock, camera_clock):
+        """The warning, once, when clocks_certainly_differ: edges stamped on
+        the mesh's clock through a direct IMU's mesh child of its own, the
+        camera on its host's realtime clock."""
+        return (
+            "%s is stamped on the mesh's clock (SensorSample.clock %d: a mesh child of the IMU "
+            "node's own, direct_imu's mesh_clock_port, which leaves the system clock alone) "
+            "and the camera on its host's realtime clock (FrameTiming.clock %d): the two are "
+            "apart by however far that host's clock is from the mesh (chrony alone over "
+            "Wi-Fi was 1.37 ms off on 2026-11-02; bear-mesh-time.service keeps it within tens "
+            "of us), and every lag here includes it. Do NOT fold it into delay_us: keep the "
+            "camera host's system clock on the mesh (bear-mesh-time.service, and "
+            "mesh_clock_port empty) instead" % (self.reference, edge_clock, camera_clock))
 
     def publish_diagnostics(self):
         if self._closed:
@@ -694,12 +921,22 @@ class LedCalib(Node):
                  else None),
                 ("edges", self.edges), ("edges_before_fit", self.edges_before_fit),
                 ("imprecise", self.imprecise),
-                ("malformed", self.malformed), ("measured", self.measured),
+                ("malformed", self.malformed), ("edges_too_close", self.edges_too_close),
+                ("edges_lost", self.edges_lost), ("measured", self.measured),
                 ("csv_rows", self.csv_rows), ("last_error", self.last_error),
+            ]
+            values += [
+                ("edge_stream", self.edge_stream or "-"),
+                ("edge_clock", self.edge_clock), ("camera_clock", self.camera_clock),
+                ("clocks", self._clocks_value()),
+                ("other_streams", ", ".join("%s (%d)" % kv for kv in sorted(
+                    self.other_samples.items())) or "-"),
             ]
             last_frame, last_edge = self.last_frame_us, self.last_edge_us
             decode_errors, decoded = self.decode_errors, self.decoded
             images, timings = self.images, self.timings
+            edge_clock, camera_clock = self.edge_clock, self.camera_clock
+            other_streams = len(self.other_samples)
         values += [
             ("fit_settled", self.fit.settled), ("fit_ready", self.fit.ready),
             ("fit_run_s", self.fit.span_us / 1e6), ("settle_s", self.settle_s),
@@ -731,10 +968,27 @@ class LedCalib(Node):
             level = WARN
             message = "no frames on %s/compressed + %s" % (self.image_topic.rstrip("/"),
                                                            self.timing_topic)
+        elif quiet_edges and self.edge_stream:
+            level, message = WARN, "no edges of %s on %s%s" % (
+                self.edge_stream, self.edges_topic,
+                " (%d other streams there: is edge_stream right?)" % other_streams
+                if other_streams else "")
         elif quiet_edges:
             level, message = WARN, "no LED edges on %s" % self.edges_topic
         elif not measuring:
             level, message = WARN, result["reason"]
+        elif result["valid"] and clocks_certainly_differ(edge_clock, camera_clock):
+            level = WARN
+            message = ("end to end, frames %+.1f us late against the edges' clock, row time "
+                       "%.4f us (%d edges); two clocks for certain (edges clock %d, camera %d): "
+                       "the lag includes their offset" % (
+                           result["lag_us"], result["row_time_us"], result["n"], edge_clock,
+                           camera_clock))
+        elif result["valid"] and clocks_differ(edge_clock, camera_clock):
+            level = OK
+            message = ("end to end, frames %+.1f us late against the edges' clock (the mesh's), "
+                       "row time %.4f us (%d edges)" % (
+                           result["lag_us"], result["row_time_us"], result["n"]))
         elif result["valid"]:
             level = OK
             message = "delay %.1f us, stamps %+.1f us late, row time %.4f us (%d edges)" % (
@@ -769,6 +1023,17 @@ class LedCalib(Node):
 
 def _signed(value):
     return "-" if value is None else "%+.1f us" % value
+
+
+def edge_counter(values):
+    """An edge sample's counter (values[1], 16 bits; the wire's int16 read
+    back as unsigned), or None when there is none or it is not a number."""
+    if len(values) < 2:
+        return None
+    value = float(values[1])
+    if not math.isfinite(value):
+        return None
+    return int(round(value)) % EDGE_COUNTER_MOD
 
 
 def main(args=None):

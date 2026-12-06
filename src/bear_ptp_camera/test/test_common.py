@@ -1,6 +1,8 @@
 """The parameter helpers every node in this package declares its parameters
 with (common.py): values as written are taken at declaration, and a later
 set is refused, because every node reads its parameters once, at start.
+And the stream-id and clock helpers camera_led_calib and camera_tap_calib
+share.
 
 Needs the workspace sourced (rclpy importable); skipped otherwise, by a
 mark rather than at import (the launch_testing pytest plugin imports every
@@ -19,8 +21,9 @@ try:
     from rclpy.executors import SingleThreadedExecutor
     from rclpy.parameter import Parameter
 
+    from bear_ptp_camera import common, tap_calib
     from bear_ptp_camera.common import (declare_bool, declare_number, declare_string,
-                                        string_list)
+                                        parse_stream_id, stream_id, string_list)
 except ImportError as error:
     ROS_MISSING = "needs the workspace sourced: %s" % error
 else:
@@ -98,3 +101,22 @@ def test_the_set_parameters_service_refuses_too(context, node):
     finally:
         executor.shutdown()
         client_node.destroy_node()
+
+
+def test_stream_ids():
+    assert stream_id("bear_ptp", 2, 131) == "bear_ptp:2:131"
+    assert parse_stream_id("p", "bear_ptp:2:131") == "bear_ptp:2:131"
+    assert parse_stream_id("p", " direct_imu:00:131 ") == "direct_imu:0:131"
+    for bad in ("", "bear_ptp", "bear_ptp:2", ":2:131", "bear_ptp:two:131",
+                "bear_ptp:2:256", "bear_ptp:-1:131", "a:1:2:3"):
+        with pytest.raises(ValueError, match="parameter p"):
+            parse_stream_id("p", bad)
+
+
+def test_clock_helpers_are_shared():
+    # Moved here from tap_calib, which imports them back by name.
+    for name in ("MESH_CLOCKS", "HOST_CLOCKS", "CLOCK_KIND_NAMES", "clock_kind",
+                 "clocks_differ", "clocks_certainly_differ", "stream_id"):
+        assert getattr(tap_calib, name) is getattr(common, name), name
+    assert common.MESH_CLOCKS == (1, 2, 4) and common.HOST_CLOCKS == (3, 5)
+    assert common.CLOCK_KIND_NAMES[common.clock_kind(2)] == "the mesh's"

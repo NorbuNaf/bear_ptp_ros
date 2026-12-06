@@ -60,7 +60,9 @@ instants and the frames' stamps must come from the same clock. In the
 Raspberry Pi's container the GPIO chip needs its device-cgroup rule
 (docker/compose.yaml), and csv_path a path in the checkout
 (/ws/bear_ptp_ros/led_calib.csv): the container's /tmp is deleted with a
-`docker compose run --rm` container. The IMU is not needed here.
+`docker compose run --rm` container. The IMU is not needed here. To see
+how the frames fall against the IMUs' clock (this delay plus the camera
+host's offset from the mesh), use camera_touch_calib.launch.py.
 """
 
 import os

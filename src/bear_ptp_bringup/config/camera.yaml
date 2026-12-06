@@ -1,12 +1,17 @@
 # Parameters for a UVC camera stamped on the same clock as the IMUs, and the
 # two tools that measure its delay: the camera node (uvc_camera), the LED
-# blinker (led_sync), the LED calibration (camera_led_calib) and the tap
-# check (camera_tap_calib). camera.launch.py, camera_led_calib.launch.py and
+# blinker (led_sync), the touch sensor's GPIO input (gpio_edges), the LED
+# calibration (camera_led_calib, which also runs the touch check) and the
+# tap check (camera_tap_calib). camera.launch.py, camera_led_calib.launch.py,
+# camera_touch_calib.launch.py, touch_edges.launch.py and
 # camera_tap_calib.launch.py load this file (argument `config`), then apply
-# their own arguments on top: they always pass the camera's `device` and,
-# where they have them, `csv_path`, `gpio_line`, `exposure_us`, `inputs`,
-# `reference` and `inputs_reliable`, so those values here only matter
-# when this file is handed to `ros2 run ... --ros-args --params-file`.
+# their own arguments on top: they always pass the camera's `device` (not
+# touch_edges) and, where they have them, `csv_path`, `gpio_line`,
+# `gpio_chip` (touch_edges, when given), `exposure_us`, `inputs`,
+# `reference`, `inputs_reliable`,
+# `edge_stream`, `edges_topic`, `edges_qos_depth` and `min_edges`, so those
+# values here only matter when this file is handed to `ros2 run ...
+# --ros-args --params-file`.
 #
 # Defaults are for the ELP 1080p module (OmniVision OV2710, rolling shutter)
 # on the Raspberry Pi 4: MJPEG 1920x1080 at 30 fps, passed through and never
@@ -63,8 +68,8 @@ uvc_camera:
     # (menu value 3): it refuses plain "Auto" (0), and whether its read-back
     # follows the auto exposure is not known (README, "Exposure"). Both
     # calibration launch files override this with their argument
-    # `exposure_us`, manual: camera_led_calib.launch.py 1000,
-    # camera_tap_calib.launch.py 2000.
+    # `exposure_us`, manual: camera_led_calib.launch.py and
+    # camera_touch_calib.launch.py 1000, camera_tap_calib.launch.py 2000.
     exposure_us: 0.0
     # exposure_dynamic_framerate: let auto exposure lower the frame rate in
     # the dark. The ELP powers up with it on; false sets it off at every
@@ -249,6 +254,68 @@ led_sync:
     # Seed of the random intervals; 0 = a different one every run.
     seed: 0
 
+gpio_edges:
+  ros__parameters:
+    # The touch check's input on the camera's own host: the edges of a GPIO
+    # input (a TTP223 touch sensor's OUT, which also lights the LED the
+    # camera films), one ON and one OFF per touch (hold_us), stamped by the kernel on CLOCK_REALTIME in the GPIO
+    # interrupt: the clock the camera stamps its frames on. Run it on the
+    # Pi that owns the camera (touch_edges.launch.py).
+    # GPIO chip, as led_sync's: "" = the 40-pin header's chip by label,
+    # /dev/gpiochipN, "fake" = no hardware (no edges; a dry run).
+    gpio_chip: ""
+    # Line offset on that chip; on a Pi the BCM GPIO number. 27 = header
+    # pin 13 (GND on pin 14 next to it). Not led_sync's line (17): one line,
+    # one owner; a busy line's error names who holds it. Launch argument
+    # `gpio_line` (touch_edges.launch.py).
+    gpio_line: 27
+    # true when the input is active (touched, LED lit) LOW. The kernel then
+    # inverts levels and edge ids: values[0] 1 still means active.
+    active_low: false
+    # The pin's pull: pull_down (an unconnected pin reads inactive, not
+    # noise), pull_up, disabled, or as_is (left as it is). A push-pull
+    # sensor output drives the pin either way; pull_down is the safe idle.
+    bias: pull_down
+    # Kernel debounce (us); 0 = none. Leave it 0 for timing: a debounced
+    # edge is stamped when the debounce period ends, on a workqueue (late
+    # by the period rounded up to a scheduler tick, and jittery), so with
+    # debounce every edge goes out imprecise (status 1) and
+    # camera_led_calib ignores it. Glitches are hold_us's job.
+    debounce_us: 0
+    # Deglitch hold (us). The bench line dips low for a few us every
+    # ~2.4 ms while held, and the kernel names almost every dip a RISING
+    # event (~410 a second). With hold_us > 0 a touch goes out as one ON,
+    # stamped with its first kernel event, and one OFF, stamped with the
+    # burst's last falling event (the release), sent once no event came for
+    # hold_us and the line reads inactive (within hold_us + 0.1 s); the
+    # events between are counted (glitches_suppressed), not published. An
+    # OFF with no closing falling event, or an ON after events the kernel
+    # dropped, goes out imprecise (status 1). Keep it under the shortest
+    # gap between touches (0.3 s on the bench) and above the dips' spacing;
+    # touches of 18 ms still come through. 0 = every kernel event, raw.
+    hold_us: 20000
+    # Events the kernel holds for the line before it drops the oldest (0 =
+    # its default, 16; 1024 is its maximum): ~2.5 s of a glitchy touch if
+    # the reader stalls. Dropped events are counted in lost (in every
+    # message and in /diagnostics); with hold_us 0 they also show as gaps
+    # in seq and values[1] (edges_lost in camera_led_calib).
+    event_buffer: 1024
+    # One SensorSample per edge: stream "<source>:0:<report>" ("touch:0:27"),
+    # values [level after the edge (1 touched, 0 released), edge number
+    # (the published edges', from 1; with hold_us 0 the kernel's
+    # line_seqno)], status 0 (1 imprecise), clock CLOCK_HOST; header.stamp
+    # = the kernel's stamp to the ns. report -1 = gpio_line (0..255).
+    # Published from a thread of its own through a 10000-edge queue, so a
+    # stalled subscriber never holds up the reader (publish_dropped).
+    # camera_touch_calib.launch.py's defaults read exactly this.
+    topic: /touch/edges
+    frame_id: touch
+    source: touch
+    report: -1
+    label: Touch
+    qos_depth: 100
+    reliable: true
+
 camera_led_calib:
   ros__parameters:
     # The camera node's topics: images from image_topic + "/compressed"
@@ -256,11 +323,29 @@ camera_led_calib:
     # paired by their exact stamp.
     image_topic: /camera/image_raw
     timing_topic: /camera/frame_timing
-    # led_sync's edges.
+    # led_sync's edges. camera_touch_calib.launch.py sets /touch/edges
+    # instead (gpio_edges: a touch sensor on the camera host's GPIO27, on
+    # the camera's clock), or /bear_ptp/samples (/direct_imu/samples): the
+    # touch edges of a Pico's GP27, on the IMUs' clock.
     edges_topic: /led_sync/edges
+    # Which stream on edges_topic is the edges, "<source>:<node>:<report>"
+    # (e.g. "touch:0:27": gpio_edges on GPIO27; "bear_ptp:2:131": node 2's
+    # touch edges, report 0x83); the
+    # others there (the IMUs) are counted as other_streams in /diagnostics
+    # and otherwise ignored. "" = every SensorSample on edges_topic is an
+    # edge (led_sync's topic carries nothing else). With a stream set,
+    # values[1] is read as its 16-bit edge counter (edges_lost).
+    edge_stream: ""
+    # Queue depth of the reliable edges subscription. 100 is a second of
+    # anything led_sync sends; /bear_ptp/samples carries 500+ IMU samples a
+    # second besides the edges, and camera_touch_calib.launch.py sets 1000.
+    edges_qos_depth: 100
     # bear_ptp_msgs/AlignmentEstimate every report_period_s: reference
-    # "led_sync:0:0", other "camera:<frame_id>", lag_us = how late the
-    # camera's stamps are now (> 0 late).
+    # the edges' stream ("led_sync:0:0", or edge_stream), other
+    # "camera:<frame_id>", lag_us = how late the camera's stamps are now
+    # (> 0 late) against the edges' clock: against the mesh's (touch
+    # edges) it is end to end, the camera's delay error plus the camera
+    # host's offset from the mesh, and is not a delay_us to put above.
     alignment_topic: /camera/alignment
     # Decode at 1/reduce of the rows and columns (1, 2, 4 or 8). Each
     # decoded row at reduce n mixes n row times, which the ramp fit models
@@ -278,14 +363,16 @@ camera_led_calib:
     # the log shows both.
     gamma: 2.2
     # Edges measured, after the camera's frame fit has settled, before the
-    # result counts as valid.
+    # result counts as valid (touch edges: a touch is two;
+    # camera_touch_calib.launch.py's min_edges argument overrides it).
     min_edges: 20
     # Frames whose driver time (stamp + delay_us) lies within this many ms
     # of an edge are searched for it: the camera's true delay must lie
     # within max_lag_ms less a frame period and half the readout (~100 ms
     # at 150, 1080p30); edges past that are skipped as "at the window edge",
     # and the log says to raise it (keep led_sync's period_s above twice
-    # it). The delay the camera node uses plays no part.
+    # it; hold each touch, and pause between touches, at least twice it).
+    # The delay the camera node uses plays no part.
     max_lag_ms: 150.0
     # Rows the LED changes by less than this fraction of the best row's
     # change are left out of the ramp fit.

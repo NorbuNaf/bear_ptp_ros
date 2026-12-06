@@ -66,8 +66,8 @@ from bear_ptp_msgs.msg import AlignmentEstimate, SensorSample
 
 from .alignment import EventAligner, estimate_lag
 from .csvlog import TimelineCsv, stream_id, time_to_us, us_to_time_fields, utc_text
-from .merge import (DEFAULT_MAX_DELAY_S, DEFAULT_MAX_FUTURE_S, DEFAULT_MAX_PAST_S,
-                    DEFAULT_SOURCE_TIMEOUT_S, TimelineMerger)
+from .merge import (DEFAULT_EVENT_MARGIN_S, DEFAULT_MAX_DELAY_S, DEFAULT_MAX_FUTURE_S,
+                    DEFAULT_MAX_PAST_S, DEFAULT_SOURCE_TIMEOUT_S, TimelineMerger)
 
 ACCEL_UNIT = "m/s^2"
 STATS_PERIOD_S = 5.0
@@ -143,6 +143,13 @@ class Stitcher(Node):
             "max_past_s", DEFAULT_MAX_PAST_S, float,
             "a sample stamped this long before it arrived is released at once, "
             "flagged late, without holding the others back; 0 turns the check off")
+        event_margin_s = self._number(
+            "event_margin_s", DEFAULT_EVENT_MARGIN_S, float,
+            "an edge stream (report 0x83, led_sync) holds the others back only this far "
+            "behind the newest sample of another stream of its device, not at its last "
+            "edge for source_timeout_s; must exceed the touch driver's poll delay")
+        if event_margin_s < 0:
+            raise ValueError("event_margin_s must not be negative")
         tick_s = self._number("tick_s", 0.005, float)
         self.csv_path = self.declare_parameter("csv_path", "").value
         self.reference = self.declare_parameter("reference", "direct_imu:0:1").value
@@ -213,7 +220,8 @@ class Stitcher(Node):
             max_delay_us=round(max_delay_s * 1e6),
             source_timeout_us=round(source_timeout_s * 1e6),
             max_future_us=round(max_future_s * 1e6) if max_future_s > 0 else None,
-            max_past_us=round(max_past_s * 1e6) if max_past_s > 0 else None)
+            max_past_us=round(max_past_s * 1e6) if max_past_s > 0 else None,
+            event_margin_us=round(event_margin_s * 1e6))
         # Publishers: /timeline and /timeline/alignment.
         self.qos = qos(qos_depth, reliable)
         self.inputs_qos = qos(qos_depth, inputs_reliable)

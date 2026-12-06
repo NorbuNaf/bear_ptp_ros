@@ -46,11 +46,22 @@ And a stream that was silent for source_timeout_us starts its newest stamp
 afresh from its next sample, so a clock that moved back while it was
 silent does not keep it out of the watermark.
 
+Event streams (an edge stream: one sample per edge of a digital line, such
+as Bear_PTP's touch input, report 0x83) are silent for seconds or minutes
+as a matter of course, so their newest stamp says nothing about what they
+have delivered since. Held to it, an edge would cap the watermark at its
+own stamp for source_timeout_us after every edge and push everything else
+out through max_delay_us: 1.5 s of extra latency, every time. Instead an
+event stream that shares a device (source:node) with a continuous stream
+borrows that stream's progress, less event_margin_us (see watermark()).
+
 Pure python (no ROS) so it can be unit tested and reused offline.
 """
 
 import heapq
 import itertools
+
+from .csvlog import device_of, is_edge_stream
 
 # A stream whose stamps run far ahead of `now` (an unseeded mesh, a wrong
 # host clock) would never be released by max_delay; this bounds what such
@@ -74,6 +85,16 @@ DEFAULT_MAX_DELAY_S = 1.5
 DEFAULT_SOURCE_TIMEOUT_S = 2.0
 DEFAULT_MAX_FUTURE_S = 5.0
 DEFAULT_MAX_PAST_S = 5.0
+# How far an event stream's next sample can come out of its device's ring
+# behind (by stamp) a sample of another stream of the same device that came
+# out before it. For the touch input that is the core-1 driver loop's time
+# from the edge's interrupt to its next touch_poll, less the other stream's
+# own stamp lag (2.2 ms for the MPU6050): well under a millisecond in steady
+# flow, a few ms across a clock handshake (the sampler parks for up to
+# BEAR_DATA_HOLD_TIMEOUT_US, 2 ms). 50 ms is ten times that and still costs
+# /timeline only 50 ms of latency while an edge stream is about, against
+# max_delay's 1.5 s.
+DEFAULT_EVENT_MARGIN_S = 0.05
 
 
 class Released(tuple):
@@ -100,9 +121,11 @@ class Released(tuple):
 
 class _Stream:
     __slots__ = ("latest_stamp_us", "last_arrival_us", "pushed", "released", "late",
-                 "future", "stale")
+                 "future", "stale", "device", "event")
 
-    def __init__(self):
+    def __init__(self, device=None, event=False):
+        self.device = device
+        self.event = bool(event)
         self.latest_stamp_us = None
         self.last_arrival_us = None
         self.pushed = 0
@@ -115,10 +138,19 @@ class _Stream:
 class TimelineMerger:
     """max_future_us / max_past_us: None turns that guard off (see the
     module docstring); max_past_us must exceed max_delay_us, or samples
-    max_delay would hold in order would be flagged stale instead."""
+    max_delay would hold in order would be flagged stale instead.
+
+    event_stream: stream id -> True for a self-paced event stream (default:
+    the edge streams, csvlog.is_edge_stream); None treats every stream as
+    continuous, as before. event_margin_us: see watermark()."""
 
     def __init__(self, max_delay_us, source_timeout_us, max_pending=DEFAULT_MAX_PENDING,
-                 max_future_us=None, max_past_us=None):
+                 max_future_us=None, max_past_us=None, event_stream=is_edge_stream,
+                 event_margin_us=round(DEFAULT_EVENT_MARGIN_S * 1e6)):
+        self.event_stream = event_stream
+        self.event_margin_us = int(event_margin_us)
+        if self.event_margin_us < 0:
+            raise ValueError("event_margin_us must not be negative")
         self.max_delay_us = int(max_delay_us)
         self.source_timeout_us = int(source_timeout_us)
         self.max_pending = int(max_pending)
@@ -150,7 +182,9 @@ class TimelineMerger:
         arrival_us = int(arrival_us)
         stream = self._streams.get(stream_id)
         if stream is None:
-            stream = self._streams[stream_id] = _Stream()
+            stream = self._streams[stream_id] = _Stream(
+                device_of(stream_id),
+                self.event_stream is not None and bool(self.event_stream(stream_id)))
         stream.pushed += 1
         if self.max_future_us is not None and stamp_us > arrival_us + self.max_future_us:
             # Not an acquisition time: kept out of everything.
@@ -182,17 +216,57 @@ class TimelineMerger:
         heapq.heappush(self._heap, (stamp_us, next(self._order), stream_id, item))
         return True
 
+    def _active(self, stream, now_us):
+        return (stream.last_arrival_us is not None and stream.latest_stamp_us is not None
+                and now_us - stream.last_arrival_us <= self.source_timeout_us)
+
     def watermark(self, now_us):
         """Min over active streams of their newest stamp; None when no
-        stream has been heard from within source_timeout_us."""
+        stream has been heard from within source_timeout_us.
+
+        An event stream (self-paced: an edge every few seconds) counts as
+        max(its newest stamp, the newest stamp of its device's continuous
+        streams - event_margin_us) for as long as one of those is active,
+        whether or not it has spoken lately. Why that is safe: a device's
+        streams leave it through one first-in-first-out ring and one link,
+        and arrive here in that order; an edge is stamped by its interrupt
+        and enters the ring at the driver's next poll, so by the time a
+        sibling's sample stamped s has arrived, every edge before
+        s - event_margin_us has arrived too, as long as no edge waits longer
+        than event_margin_us for its poll (DEFAULT_EVENT_MARGIN_S says why
+        50 ms is ample). The margin also covers the siblings' own stamp lags
+        (an MPU6050's stamps are its data-ready edge less 2.2 ms, a BNO085's
+        less its filter delay), which make a device's streams overlap by a
+        few ms rather than come strictly in stamp order. Only the event
+        stream is lifted: the continuous streams count exactly as before,
+        so their order on /timeline cannot change.
+
+        An event stream with no active continuous stream on its device (a
+        node carrying the touch input alone, led_sync on its own host) has
+        nothing to borrow and counts as any stream does: it holds the
+        watermark at its last edge for source_timeout_us, the others then
+        going out through max_delay_us. Pair the touch input with an IMU on
+        the same board to avoid that. And the very first edge of a stream
+        has nothing to be compared with: if it waited longer for its poll
+        than its sibling's stamp lag it is released late (flagged), not
+        lost."""
+        siblings = {}
+        for stream in self._streams.values():
+            if not stream.event and self._active(stream, now_us):
+                newest = siblings.get(stream.device)
+                if newest is None or stream.latest_stamp_us > newest:
+                    siblings[stream.device] = stream.latest_stamp_us
         mark = None
         for stream in self._streams.values():
-            if stream.last_arrival_us is None or stream.latest_stamp_us is None:
+            if stream.latest_stamp_us is None:
                 continue
-            if now_us - stream.last_arrival_us > self.source_timeout_us:
+            value = stream.latest_stamp_us
+            if stream.event and stream.device in siblings:
+                value = max(value, siblings[stream.device] - self.event_margin_us)
+            elif not self._active(stream, now_us):
                 continue
-            if mark is None or stream.latest_stamp_us < mark:
-                mark = stream.latest_stamp_us
+            if mark is None or value < mark:
+                mark = value
         return mark
 
     def pop_ready(self, now_us):
@@ -251,7 +325,7 @@ class TimelineMerger:
         for stream_id, s in self._streams.items():
             row = {"pushed": s.pushed, "released": s.released, "late": s.late,
                    "future": s.future, "stale": s.stale,
-                   "latest_stamp_us": s.latest_stamp_us}
+                   "latest_stamp_us": s.latest_stamp_us, "event": s.event}
             if now_us is not None:
                 row["active"] = (s.last_arrival_us is not None
                                  and now_us - s.last_arrival_us <= self.source_timeout_us)

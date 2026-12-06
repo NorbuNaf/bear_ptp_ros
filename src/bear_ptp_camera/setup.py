@@ -26,6 +26,7 @@ setup(
         "console_scripts": [
             "uvc_camera = bear_ptp_camera.camera_node:main",
             "led_sync = bear_ptp_camera.led_sync:main",
+            "gpio_edges = bear_ptp_camera.gpio_edges:main",
             "camera_led_calib = bear_ptp_camera.led_calib:main",
             "camera_tap_calib = bear_ptp_camera.tap_calib:main",
             "camera_preview = bear_ptp_camera.preview:main",

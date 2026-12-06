@@ -41,6 +41,50 @@ def stream_id(source, node, report):
     return "%s:%d:%d" % (source, int(node), int(report))
 
 
+# Edge streams: one sample per edge of a digital line, values[0] the level
+# after it (1 = on). Bear_PTP's touch input (report 0x83, GP27, from a mesh
+# node or the direct IMU: values [level, edge counter], unit "");
+# camera_led_sync's Pi GPIO edges (values [1] or [0], on the camera host's
+# clock); and gpio_edges' kernel-stamped edges of a Pi GPIO input (source
+# "touch", report = the line: "touch:0:27"; values [level, edge counter],
+# on the camera host's clock). Self-paced: nothing for minutes, then a few
+# in a second. These helpers are shared by the merger, the plots and
+# camera_review.
+EDGE_REPORT = 0x83
+LED_SYNC_STREAM = "led_sync:0:0"
+# gpio_edges' default source: every stream of it is an edge stream, whatever
+# its report (the GPIO line). A gpio_edges given another `source` is not
+# recognised here (camera_review still reads it when named with --edges).
+GPIO_EDGES_SOURCE = "touch"
+
+
+def split_stream_id(stream):
+    """(source, node, report) of "source:node:report"; (stream, None, None)
+    for an id not of that form. The source may itself hold colons."""
+    parts = str(stream).rsplit(":", 2)
+    if len(parts) == 3:
+        try:
+            return parts[0], int(parts[1]), int(parts[2])
+        except ValueError:
+            pass
+    return str(stream), None, None
+
+
+def is_edge_stream(stream):
+    """True for a touch-edge stream (any source, report 0x83), led_sync's,
+    or gpio_edges' (source "touch", any report)."""
+    source, _, report = split_stream_id(stream)
+    return stream == LED_SYNC_STREAM or (report is not None and (
+        report == EDGE_REPORT or source == GPIO_EDGES_SOURCE))
+
+
+def device_of(stream):
+    """"source:node": the device whose ring and link a stream's samples
+    share with its other streams (the id itself when not source:node:report)."""
+    source, node, report = split_stream_id(stream)
+    return stream if report is None else "%s:%d" % (source, node)
+
+
 def row_for(stamp_us, stream, sample, late):
     values = list(sample.values)[:4]
     received = time_to_us(sample.received)

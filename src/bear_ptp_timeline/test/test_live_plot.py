@@ -152,6 +152,63 @@ def test_a_stream_with_only_invalid_lags_is_in_the_legend():
         plt.close(figure.fig)
 
 
+def test_edge_streams_are_kept_as_edges_not_skipped():
+    data = RollingStreams(window_s=5.0)
+    # The touch input on node 2 (report 0x83, values [level, counter]) and
+    # led_sync's Pi GPIO edges (values [1] / [0]).
+    assert data.add_sample("bear_ptp:2:131", NOW - 3_000_000, "", [1.0, 7.0], NOW)
+    assert data.add_sample("bear_ptp:2:131", NOW - 2_500_000, "", [0.0, 8.0], NOW)
+    assert data.add_sample("bear_ptp:2:131", NOW - 9_000_000, "", [1.0, 6.0], NOW)  # old
+    assert data.add_sample("led_sync:0:0", NOW - 1_000_000, "", [1.0], NOW)
+    # gpio_edges' kernel-stamped Pi GPIO27 edges (values [level, line_seqno]).
+    assert data.add_sample("touch:0:27", NOW - 1_500_000, "", [1.0, 1.0], NOW)
+    assert not data.add_sample("bear_ptp:2:131", 0, "", [1.0, 9.0], NOW)    # unstamped
+    assert data.skipped == 1
+    snap = data.snapshot(NOW)
+    assert snap["edges"]["bear_ptp:2:131"] == ([-3.0, -2.5], [1, 0])
+    assert snap["edges"]["led_sync:0:0"] == ([-1.0], [1])
+    assert snap["edges"]["touch:0:27"] == ([-1.5], [1])
+    assert snap["streams"] == {}
+    # show_edges off: skipped, as before edges were drawn.
+    off = RollingStreams(edges=False)
+    assert not off.add_sample("bear_ptp:2:131", NOW, "", [1.0, 1.0], NOW)
+    assert off.skipped == 1 and off.snapshot(NOW)["edges"] == {}
+
+
+def test_figure_marks_edges_across_the_acceleration_panel():
+    plt, figure = make_figure(window_s=5.0)
+    try:
+        data = RollingStreams(window_s=5.0)
+        for i in range(100):
+            stamp = NOW - 4_000_000 + 40_000 * i
+            data.add_sample("bear_ptp:2:128", stamp, "m/s^2", [0, 0, 9.8 + i % 3], stamp + 2_500)
+        for stamp, level in ((NOW - 3_000_000, 1), (NOW - 2_000_000, 0), (NOW - 1_000_000, 1)):
+            data.add_sample("bear_ptp:2:131", stamp, "", [float(level), 1.0], stamp + 5_000)
+        figure.update(data.snapshot(NOW))
+        figure.fig.canvas.draw()
+        rise, fall = figure.edge_marks["bear_ptp:2:131"]
+        assert [seg[0][0] for seg in rise.get_segments()] == pytest.approx(
+            [NOW_S - 3.0, NOW_S - 1.0], abs=1e-6)
+        assert [seg[0][0] for seg in fall.get_segments()] == pytest.approx(
+            [NOW_S - 2.0], abs=1e-6)
+        # Full height of the panel, whatever |a| is: y in axes fractions.
+        assert [p[1] for p in rise.get_segments()[0]] == [0.0, 1.0]
+        assert rise.get_linestyle() != fall.get_linestyle()
+        # The |a| range is the samples', not stretched to the markers.
+        low, high = figure.ax.get_ylim()
+        assert 9.0 < low and high < 12.5
+        labels = [t.get_text() for t in figure.ax.get_legend().get_texts()]
+        assert "bear_ptp:2:131 edges (solid: on, dashed: off)" in labels
+        assert not any(label.startswith("bear_ptp:2:131 ") and "age" in label
+                       for label in labels)
+        # Zooming fits |a| to the samples alone too.
+        figure.zoom(figure.ax, NOW_S - 2.0, 0.1)
+        low, high = figure.ax.get_ylim()
+        assert 9.0 < low and high < 12.5
+    finally:
+        plt.close(figure.fig)
+
+
 def test_wall_text_is_the_time_of_day_resolved_to_the_span():
     from bear_ptp_timeline.live_plot import wall_text
     assert wall_text(NOW_S - 7.0, 10.0, UTC) == "14:13:13"
@@ -274,6 +331,7 @@ def test_node_callbacks_fill_the_buffers(context):
     node = LivePlot(context=context)
     try:
         assert node.inputs == ["/bear_ptp/samples", "/direct_imu/samples"]
+        assert node.show_edges and node.data.show_edges
         now = node.now_us()
         msg = SensorSample()
         msg.header.stamp.sec, msg.header.stamp.nanosec = us_to_time_fields(now - 1_000_000)
@@ -289,6 +347,12 @@ def test_node_callbacks_fill_the_buffers(context):
         assert len(x) == 1 and -1.5 < x[0] < -0.9 and v == [pytest.approx(9.8)]
         assert age_ms >= 1000.0       # arrived (here, now) a second after its stamp
         assert snap["lags"]["bear_ptp:3:1"][1] == [42.0]
+        edge = SensorSample()
+        edge.header.stamp.sec, edge.header.stamp.nanosec = us_to_time_fields(now - 500_000)
+        edge.source, edge.node, edge.report = "bear_ptp", 3, 131
+        edge.values = [1.0, 12.0]
+        node.on_sample(edge)
+        assert node.snapshot()["edges"]["bear_ptp:3:131"][1] == [1]
     finally:
         node.destroy_node()
 

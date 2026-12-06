@@ -109,6 +109,9 @@ def test_default_parameters(context):
         assert stitcher.merger.source_timeout_us == 2_000_000
         assert stitcher.merger.max_future_us == 5_000_000
         assert stitcher.merger.max_past_us == 5_000_000
+        # Edge streams hold the timeline back only 50 ms behind their device.
+        assert stitcher.merger.event_margin_us == 50_000
+        assert stitcher.merger.event_stream("bear_ptp:2:131")
         assert stitcher.qos.depth == 1000
         assert stitcher.qos.reliability.name == "RELIABLE"
         assert stitcher.inputs_qos.reliability.name == "RELIABLE"

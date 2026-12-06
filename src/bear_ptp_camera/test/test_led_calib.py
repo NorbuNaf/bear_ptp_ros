@@ -114,6 +114,41 @@ def edge_msg(stamp_us, on, precise=True, seq=1):
     return msg
 
 
+def touch_msg(stamp_us, on, counter, node=2, clock=None):
+    """A touch edge as mesh_bridge publishes it (the firmware's report
+    0x83 on GP27): values [level after the edge, edge counter], unit "",
+    status 0, on the mesh's clock (CLOCK_MESH_CONVERGED by default). The
+    counter goes out as int16 on the wire, so above 32767 it reads
+    negative."""
+    msg = SensorSample()
+    set_time(msg.header.stamp, stamp_us)
+    msg.header.frame_id = "bear_ptp/node%d" % node
+    msg.source, msg.node, msg.addr, msg.report = "bear_ptp", node, 4, 131
+    msg.label = "Touch edge"
+    raw = counter - 65536 if counter > 32767 else counter
+    msg.values = [1.0 if on else 0.0, float(raw)]
+    msg.raw = [1 if on else 0, raw]
+    msg.raw_scale = 1.0
+    msg.status = 0
+    msg.clock = SensorSample.CLOCK_MESH_CONVERGED if clock is None else clock
+    set_time(msg.received, stamp_us + 30_000)
+    return msg
+
+
+def imu_msg(stamp_us, node=2, report=128, clock=None):
+    """An accelerometer sample of the same node, on the same topic."""
+    msg = SensorSample()
+    set_time(msg.header.stamp, stamp_us)
+    msg.header.frame_id = "bear_ptp/node%d" % node
+    msg.source, msg.node, msg.addr, msg.report = "bear_ptp", node, 4, report
+    msg.label = "MPU6050 accel"
+    msg.unit = "m/s^2"
+    msg.values = [0.3, -0.1, 9.81]
+    msg.status = 0
+    msg.clock = SensorSample.CLOCK_MESH_CONVERGED if clock is None else clock
+    return msg
+
+
 def frame_msgs(stamp_us, data, k, delay_us=0.0, frame_id="test_cam", fmt="jpeg",
                height=HEIGHT, index=None, fit_ready=True, period_us=PERIOD_US,
                fit_settled=None, provisional=False):
@@ -147,9 +182,11 @@ class Scene:
     in the order they would arrive: (arrival_us, kind, message(s))."""
 
     def __init__(self, n_edges=16, seed=3, spacing_us=280_000, jitter_us=40_000,
-                 imprecise=(), late_edges_us=0, delay_used=0.0, fit=None):
+                 imprecise=(), late_edges_us=0, delay_used=0.0, fit=None, edge_maker=None):
         """fit: k -> (FrameTiming index, fit_ready, fit_settled) of frame k;
-        default (k, True, True)."""
+        default (k, True, True). edge_maker: (i, t_us, on) -> (arrival_us,
+        SensorSample) for edge i, the LED's true instant t_us (on the
+        camera's clock); default led_sync's message, 1 ms after."""
         rng = random.Random(seed)
         t, on, self.edges = T0 + 200_000, False, []
         for _ in range(n_edges):
@@ -161,6 +198,10 @@ class Scene:
             exposure_us=EXPOSURE_US, first_frame_us=T0, led_edges=self.edges, seed=seed)
         events = []
         for i, (t_e, on) in enumerate(self.edges):
+            if edge_maker is not None:
+                arrival, msg = edge_maker(i, t_e, on)
+                events.append((arrival, "edge", msg))
+                continue
             events.append((t_e + 1_000 + late_edges_us, "edge",
                            edge_msg(t_e, on, precise=i not in imprecise, seq=i + 1)))
         last = self.edges[-1][0] + 400_000
@@ -902,6 +943,8 @@ def test_defaults(context):
         assert node.max_lag_us == 150_000 and node.min_contrast == 0.05
         assert node.settle_s == 0.0 and node.fit.settle_us == 0.0    # fit_settled is the wait
         assert node.csv_path == "" and node.ring_s == 2.0
+        assert node.edge_stream == "" and node.reference == "led_sync:0:0"
+        assert node.edges_qos_depth == 100 and node.edges_sub.qos_profile.depth == 100
         assert node.image_sub.topic_name == "/camera/image_raw/compressed"
         assert node.timing_sub.topic_name == "/camera/frame_timing"
         assert node.edges_sub.topic_name == "/led_sync/edges"
@@ -924,7 +967,7 @@ def test_integer_values_are_accepted_for_floats(context):
                                          ("max_lag_ms", 0.0), ("min_contrast", 1.0),
                                          ("report_period_s", -1.0), ("ring_s", -0.5),
                                          ("settle_s", -1.0), ("settle_s", float("nan")),
-                                         ("reduce", "two")])
+                                         ("reduce", "two"), ("edges_qos_depth", 0)])
 def test_bad_parameters_are_a_clean_value_error(context, name, value):
     with pytest.raises(ValueError, match=name):
         make_node(context, **{name: value})
@@ -997,3 +1040,294 @@ def test_profile_is_the_linearised_rows_without_linearising_the_frame(monkeypatc
         assert got.dtype == np.float64 and got.shape == profile.shape
         np.testing.assert_allclose(got, profile, rtol=0, atol=1e-6)
     assert max(sizes, default=0) <= 256            # the table, never a frame
+
+
+# -- touch edges: a sensor on a Pico's GP27 lighting the LED, on the IMUs' clock -----------------
+
+OFFSET_US = 1_500          # the mesh's clock less the camera host's: the edges read this late
+TOUCH = "bear_ptp:2:131"
+
+
+def touch_scene(offset_us=OFFSET_US, imu_hz=500, clock=None, n_edges=16, seed=6):
+    """The LED lit by the touch sensor, rendered on the camera host's clock;
+    its edges stamped on the mesh's (t + offset_us), counted 1, 2, ..., and
+    arriving 30 ms later through the radio and the master's USB, with node
+    2's accelerometer at imu_hz on the same topic (stamped on the mesh's
+    clock too)."""
+    def make(i, t_us, on):
+        return t_us + 30_000, touch_msg(t_us + offset_us, on, i + 1, clock=clock)
+    scene = Scene(n_edges=n_edges, seed=seed, edge_maker=make)
+    period = int(1e6 / imu_hz)
+    imu = [(t + 30_000, "edge", imu_msg(t + offset_us, clock=clock))
+           for t in range(T0, scene.edges[-1][0] + 400_000, period)]
+    scene.imu_samples = len(imu)
+    scene.events = sorted(scene.events + imu, key=lambda event: event[0])
+    return scene
+
+
+def test_touch_edges_on_the_mesh_clock_among_imu_samples(context):
+    # mesh_bridge's /bear_ptp/samples: node 2's touch edges (report 0x83)
+    # among its accelerometer's 500 samples a second. edge_stream picks
+    # the edges; the IMU samples are counted and touch nothing else (no
+    # decoding near them). The edges are on the mesh's clock, OFFSET_US
+    # ahead of the camera host's, so the delay measured against them is
+    # the camera's true delay less that offset: led_analysis takes the
+    # delay as edge - (stamp + delay_used) at the ramp, and an edge stamp
+    # later by OFFSET_US makes the frames look that much less late.
+    scene = touch_scene()
+    spy = SpyDecoder()
+    node = make_node(context, spy, edge_stream=TOUCH, edges_topic="/bear_ptp/samples",
+                     edges_qos_depth=1000, min_edges=8, max_lag_ms=100.0)
+    log = capture_log(node)
+    try:
+        assert node.edges_sub.qos_profile.depth == 1000
+        feed(node, scene.events)
+        msg, result = node.report()
+        node.report()
+        status = node.calibration_status(node.now_us())
+    finally:
+        node.close()
+        node.destroy_node()
+
+    assert result["valid"], result
+    assert abs(result["delay_us"] - (D_TRUE - OFFSET_US)) <= 20, result
+    assert msg.valid and msg.reference == TOUCH and msg.other == "camera:test_cam"
+    assert msg.lag_us == pytest.approx(D_TRUE - OFFSET_US, abs=20)     # end to end
+    assert msg.reference_samples == 16
+    # The IMU samples: counted, never edges, never a reason to decode.
+    assert node.edges == 16 and node.malformed == 0
+    assert node.other_samples == {"bear_ptp:2:128": scene.imu_samples}
+    assert 16 * 5 <= len(spy.calls) <= 16 * 8 < scene.frames
+    assert node.edges_lost == 0 and node.edges_too_close == 0
+    v = values(status)
+    assert v["edge_stream"] == TOUCH and v["reference"] == TOUCH
+    assert v["other_streams"] == "bear_ptp:2:128 (%d)" % scene.imu_samples
+    assert v["edge_clock"] == "2" and v["camera_clock"] == "5"
+    assert v["clocks"] == ("edges 2, camera 5: the mesh's and its host's realtime clock: the "
+                           "lag is end to end, the camera's delay error plus that host's "
+                           "offset from the mesh")
+    assert level(status) == OK and status.message.startswith("end to end")
+    # Said once, at info level, not as a warning; and the result line is
+    # the end-to-end one.
+    noted = [text for text in log.at("info") if "end-to-end check" in text]
+    assert len(noted) == 1 and TOUCH in noted[0]
+    assert "mesh - host" in noted[0] and "led_sync" in noted[0]
+    # The lag is host - mesh: here the mesh is ahead, and the lag came out
+    # below the true delay, the opposite sign of bear-mesh-time's "mesh - host".
+    assert "opposite sign (host ahead of the mesh makes the lag positive)" in noted[0]
+    assert not log.at("warn")
+    line = [text for text in log.at("info") if text.startswith("camera:test_cam vs ")][-1]
+    assert "End to end against the IMUs' clock" in line
+    assert "put delay_us" not in line
+
+
+@pytest.mark.parametrize("edge_clock", [1, 2, 4, 5, 3])
+def test_the_result_line_says_what_the_edges_clock_makes_the_lag(context, edge_clock):
+    # Edges on the camera's own clock (led_sync, 5; a direct IMU on its
+    # host's fit, 3): the delay_us advice, as always. On the mesh's (1, 2):
+    # how late the frames are against the IMUs, end to end, with delay_us
+    # left to the LED calibration, an info line once and OK. On a direct
+    # IMU's own mesh child (4): two clocks for certain, a warning once and
+    # WARN, as camera_tap_calib does.
+    data = jpeg_frame()
+    node = make_node(context, edge_stream=TOUCH)
+    log = capture_log(node)
+    try:
+        node.on_timing(frame_msgs(T0, data, 0)[1])
+        node.on_edge(touch_msg(T0 + 1_000_000, True, 1, clock=edge_clock))
+        result = node.calibrator.result()
+        result.update(delay_us=-15_987.4, delay_used_us=-16_000.0, lag_us=12.6,
+                      row_time_us=-30.21, readout_us=32_596.6, rising_delay_us=-15_970.0,
+                      falling_delay_us=-16_004.8, residual_rms_us=6.2, r_squared=0.99999,
+                      n=40, n_rising=20, n_falling=20, outliers=1, exposure_us=1000.0,
+                      exposure_known=True, measured_exposure_us=1012.0, valid=True,
+                      reason="", skipped={})
+        line = node.describe(result)
+        node.report()
+        node.report()
+        clocks = values(node.calibration_status(node.now_us()))["clocks"]
+    finally:
+        node.close()
+        node.destroy_node()
+    # The row time does not depend on the clock: advised either way.
+    assert "readout_us: 32597" in line
+    if edge_clock in (3, 5):
+        assert "put delay_us: -15987 in camera.yaml (uvc_camera) and restart it" in line
+        assert "End to end" not in line
+        assert not log.at("warn") and not any("clock" in t for t in log.at("info"))
+        assert clocks == "edges %d, camera 5: both a host's realtime clock" % edge_clock
+        return
+    assert "put delay_us" not in line
+    assert "End to end against the IMUs' clock: the camera's frames are stamped 12.6 us " \
+        "late" in line
+    assert "(SensorSample.clock %d)" % edge_clock in line
+    assert "take delay_us from the LED calibration (led_sync" in line.replace("Take", "take")
+    if edge_clock == 4:
+        warned = [t for t in log.at("warn") if "mesh's clock" in t]
+        assert len(warned) == 1 and "Do NOT fold it into delay_us" in warned[0]
+        assert "do NOT fold it into delay_us" in line and "mesh_clock_port" in line
+        assert not any("end-to-end check" in t for t in log.at("info"))
+        assert clocks.startswith("edges 4, camera 5: two clocks (mesh_clock_port)")
+        return
+    assert not log.at("warn")
+    assert len([t for t in log.at("info") if "end-to-end check" in t]) == 1
+    assert "camera's delay error plus that host's offset from the mesh" in line
+    assert "with led_sync's delay_us already in camera.yaml, the lag left here is the " \
+        "camera host's offset from the mesh plus the calibration's residual" in line
+    assert "journalctl -u bear-mesh-time" in line and "mesh - host" in line
+
+
+def test_the_valid_status_says_end_to_end_or_two_clocks(context):
+    data = jpeg_frame()
+    node = make_node(context, edge_stream=TOUCH)
+    try:
+        node.on_timing(frame_msgs(T0, data, 0)[1])
+        drain(node)                          # the worker has started over for the settled fit
+        for clock, want in ((2, OK), (4, WARN)):
+            node.on_edge(touch_msg(T0 + 1_000_000, True, 1, clock=clock))
+            result = dict(node.calibrator.result(), delay_us=3_500.0, lag_us=3_500.0,
+                          row_time_us=111.5, n=20, valid=True, reason="")
+            node.calibrator.result = lambda result=result: result
+            with node.lock:
+                node.last_frame_us = node.last_edge_us = node.now_us()
+            status = node.calibration_status(node.now_us())
+            assert level(status) == want, status.message
+            assert status.message.startswith("end to end, frames +3500.0 us late")
+            if clock == 4:
+                assert "two clocks for certain" in status.message
+    finally:
+        node.close()
+        node.destroy_node()
+
+
+def test_a_gap_in_the_edge_counter_is_counted_as_lost_edges(context):
+    data = jpeg_frame()
+    node = make_node(context, edge_stream=TOUCH)
+    t = T0 + 1_000_000
+
+    def run(counters):
+        node._last_counter = None            # each run starts afresh
+        before = node.edges_lost
+        for counter in counters:
+            nonlocal t
+            t += 500_000
+            node.on_edge(touch_msg(t, node.edges % 2 == 0, counter))
+        return node.edges_lost - before
+
+    try:
+        node.on_timing(frame_msgs(T0, data, 0)[1])
+        assert run((1, 2, 5, 6)) == 2                       # 3 and 4 never came
+        assert run((32766, 32767, 32768, 32769)) == 0       # through the int16 sign
+        assert run((65534, 65535, 0, 1)) == 0               # through the 16-bit wrap
+        assert run((40, 3, 4)) == 0                         # the node restarted
+        assert run((7, 7)) == 0                             # the same edge twice
+        assert run((10, 50)) == 39
+        assert node.edges_lost == 41 and node.edges == 19
+        line = node.describe(node.calibrator.result())
+        assert "41 edges lost on the way" in line
+        assert values(node.calibration_status(node.now_us()))["edges_lost"] == "41"
+    finally:
+        node.close()
+        node.destroy_node()
+
+
+def test_without_edge_stream_the_counter_is_not_read(context):
+    # led_sync's edges have no counter; anything on the topic is an edge,
+    # as before edge_stream existed.
+    node = make_node(context)
+    try:
+        node.on_edge(touch_msg(T0, True, 1))
+        node.on_edge(touch_msg(T0 + 500_000, False, 9))
+        assert node.edges == 2 and node.edges_lost == 0
+        assert node.reference == TOUCH and not node.other_samples
+    finally:
+        node.close()
+        node.destroy_node()
+
+
+@pytest.mark.parametrize("edge_stream, advice", [
+    (TOUCH, "hold each touch at least ~300 ms and pause as long between touches"),
+    ("", "keep led_sync's period_s above twice max_lag_ms")])
+def test_edges_too_close_together_are_counted_with_advice(context, edge_stream, advice):
+    # A touch released 200 ms after it began: within 2 x max_lag (300 ms)
+    # the two edges share each other's window and both are skipped as
+    # unsteady. Edges before the camera's fit settled are not counted.
+    data = jpeg_frame()
+    node = make_node(context, edge_stream=edge_stream)
+    make = (lambda t, on: touch_msg(t, on, 1)) if edge_stream else edge_msg
+    try:
+        node.on_edge(make(T0 - 1_000_000, True))                # before the fit: not counted
+        node.on_edge(make(T0 - 900_000, False))
+        for m in frame_msgs(T0, data, 0):
+            (node.on_image if isinstance(m, CompressedImage) else node.on_timing)(m)
+        for t, on in ((1_000_000, True), (1_200_000, False), (2_000_000, True),
+                      (2_400_000, False), (2_650_000, True)):
+            node.on_edge(make(T0 + t, on))
+        assert node.edges_before_fit == 2
+        assert node.edges_too_close == 2                        # at 1.2 s and 2.65 s
+        line = node.describe(node.calibrator.result())
+        assert ("2 edges came within 300 ms (2 x max_lag_ms) of the edge before, which "
+                "skips both as unsteady: " + advice) in line
+        assert values(node.calibration_status(node.now_us()))["edges_too_close"] == "2"
+    finally:
+        node.close()
+        node.destroy_node()
+
+
+def test_quiet_edge_stream_says_which_stream_is_missing(context):
+    node = make_node(context, edge_stream="bear_ptp:3:131", edges_topic="/bear_ptp/samples")
+    try:
+        node.on_edge(imu_msg(T0))
+        with node.lock:
+            node.last_frame_us = node.now_us() + 10_000_000
+        status = node.calibration_status(node.now_us() + 10_000_000)
+    finally:
+        node.close()
+        node.destroy_node()
+    assert level(status) == WARN
+    assert status.message == ("no edges of bear_ptp:3:131 on /bear_ptp/samples (1 other "
+                              "streams there: is edge_stream right?)")
+    assert node.edges == 0 and node.reference == "bear_ptp:3:131"
+
+
+@pytest.mark.parametrize("value", ["bear_ptp:2", "bear_ptp:x:131", ":2:131", "bear_ptp:2:300",
+                                   "bear_ptp:2:131:0", "bear_ptp:-1:131"])
+def test_a_bad_edge_stream_is_a_clean_value_error(context, value):
+    with pytest.raises(ValueError, match="edge_stream"):
+        make_node(context, edge_stream=value)
+
+
+def test_edge_stream_is_normalised(context):
+    node = make_node(context, edge_stream=" bear_ptp:02:131 ")
+    try:
+        assert node.edge_stream == TOUCH and node.reference == TOUCH
+    finally:
+        node.close()
+        node.destroy_node()
+
+
+class Log:
+    """Stands in for a node's logger: every line, by level."""
+
+    def __init__(self):
+        self.lines = []
+
+    def info(self, text):
+        self.lines.append(("info", text))
+
+    def warn(self, text):
+        self.lines.append(("warn", text))
+
+    warning = warn
+
+    def error(self, text):
+        self.lines.append(("error", text))
+
+    def at(self, level):
+        return [text for lvl, text in self.lines if lvl == level]
+
+
+def capture_log(node):
+    log = Log()
+    node.get_logger = lambda: log
+    return log

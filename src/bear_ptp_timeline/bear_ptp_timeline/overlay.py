@@ -13,6 +13,11 @@ over the plotted span for each stream against --reference and prints the
 lags; --shift also redraws each valid stream moved back by its lag, to show
 what the alignment would look like with that offset taken out.
 
+Edge streams in the CSV (Bear_PTP's touch input, report 0x83, v0 the
+level after the edge; camera_led_sync's led_sync:0:0) are drawn as
+vertical lines at each edge's stamp, solid where the line went on and
+dashed where it went off; --no-edges leaves them out.
+
     ros2 run bear_ptp_timeline overlay timeline.csv
     ros2 run bear_ptp_timeline overlay timeline.csv --start 12 --duration 0.5 --align --save knock.png
 """
@@ -22,12 +27,14 @@ import math
 import sys
 
 from .alignment import estimate_lag
-from .csvlog import read_rows, utc_text
+from .csvlog import is_edge_stream, read_rows, utc_text
 
 ACCEL_UNIT = "m/s^2"
 # Fixed categorical order, assigned to streams in sorted order so a stream
 # keeps its colour between runs of the same recording.
 COLORS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300")
+# Edge streams' markers: dark neutrals and a purple, apart from COLORS.
+EDGE_COLORS = ("#3d3d3d", "#8a3ffc", "#8c6d1f")
 
 
 def load_streams(path, streams=None):
@@ -46,6 +53,30 @@ def load_streams(path, streams=None):
         order = sorted(range(len(t)), key=t.__getitem__)
         data[stream] = ([t[i] for i in order], [v[i] for i in order])
     return data
+
+
+def load_edges(path, streams=None):
+    """edge stream id -> [(stamp_us, level 0/1), ...] sorted by stamp, for
+    every edge stream (report 0x83, led_sync:0:0) in the CSV."""
+    edges = {}
+    for row in read_rows(path):
+        stream = row.get("stream", "")
+        if not row["values"] or not is_edge_stream(stream):
+            continue
+        if streams and stream not in streams:
+            continue
+        edges.setdefault(stream, []).append(
+            (row["stamp_unix_us"], 1 if row["values"][0] > 0.5 else 0))
+    return {stream: sorted(e) for stream, e in edges.items()}
+
+
+def clip_edges(edges, start_us, stop_us):
+    out = {}
+    for stream, e in edges.items():
+        keep = [p for p in e if start_us <= p[0] <= stop_us]
+        if keep:
+            out[stream] = keep
+    return out
 
 
 def clip(data, start_us, stop_us):
@@ -82,6 +113,9 @@ def build_parser():
     parser.add_argument("--grid-us", type=int, default=500)
     parser.add_argument("--shift", action="store_true",
                         help="with --align, also draw each valid stream moved back by its lag")
+    parser.add_argument("--no-edges", action="store_true",
+                        help="leave out the edge streams' markers (touch input report 0x83, "
+                             "led_sync:0:0)")
     parser.add_argument("--save", default="", help="write the figure to this file instead of showing it")
     return parser
 
@@ -90,15 +124,18 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     wanted = [s for s in args.streams.split(",") if s]
     data = load_streams(args.csv, wanted)
-    if not data:
+    edges = {} if args.no_edges else load_edges(args.csv, wanted)
+    if not data and not edges:
         print("no m/s^2 samples in %s" % args.csv, file=sys.stderr)
         return 1
-    first = min(t[0] for t, _ in data.values())
+    stamps = [t for t, _ in data.values()] + [[p[0] for p in e] for e in edges.values()]
+    first = min(t[0] for t in stamps)
     start_us = first + int(args.start * 1e6)
     stop_us = start_us + int(args.duration * 1e6) if args.duration > 0 else max(
-        t[-1] for t, _ in data.values())
+        t[-1] for t in stamps)
     data = clip(data, start_us, stop_us)
-    if not data:
+    edges = clip_edges(edges, start_us, stop_us)
+    if not data and not edges:
         print("no samples between --start and --duration", file=sys.stderr)
         return 1
 
@@ -133,6 +170,13 @@ def main(argv=None):
             xs = [(s - r["lag_us"] - start_us) / 1e6 for s in t]
             ax.plot(xs, v, color=color, linewidth=1.0, linestyle="--", alpha=0.7,
                     label="%s moved %+.0f us" % (stream, -r["lag_us"]))
+    for i, stream in enumerate(sorted(edges)):
+        color = EDGE_COLORS[i % len(EDGE_COLORS)]
+        for n, (stamp, level) in enumerate(edges[stream]):
+            ax.axvline((stamp - start_us) / 1e6, color=color, linewidth=1.1,
+                       linestyle="-" if level else "--",
+                       label=("%s edges (solid: on, dashed: off)" % stream) if n == 0
+                       else "_nolegend_")
     ax.set_xlabel("seconds after %s (acquisition stamp)" % utc_text(start_us))
     ax.set_ylabel("|a| (m/s²)")
     ax.grid(True, color="#d9d9d9", linewidth=0.6)

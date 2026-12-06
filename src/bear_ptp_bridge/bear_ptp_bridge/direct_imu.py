@@ -37,7 +37,10 @@ only (see convert.IMU_FIELDS).
 drift), the mesh clock if there is one (the child's state and session, its
 fit, steps, and how far the mesh is from this host's realtime clock), the
 device's counters (overruns are samples its ring dropped), sequence gaps
-(lines lost on USB), and each report's rate and latency floor.
+(lines lost on USB), and each report's rate and latency floor. A report
+WARNs when a window passes without a sample, unless its caps line announced
+it self-paced (period_us 0: the touch edges of GP27, report 0x83, come only
+when the sensor is touched or released).
 """
 
 import inspect
@@ -539,9 +542,15 @@ class DirectImu(BridgeNode):
                   ("nominal_hz", "%.1f" % (1e6 / stream.period_us) if stream.period_us else None),
                   ("rate_hz", "%.1f" % window["rate_hz"]), ("samples", window["samples"]),
                   ("latency_floor_us", window["latency_floor_us"]),
-                  ("backwards_stamps", window["backwards_stamps"])]
+                  ("backwards_stamps", window["backwards_stamps"]),
+                  ("self_paced", self_paced(stream))]
         levels = [OK]
-        if window["window_samples"] == 0:
+        if window["window_samples"] == 0 and self_paced(stream):
+            # A stream that sends only when something happens (the touch
+            # edges of GP27, report 0x83): silence is its normal state.
+            message = "self-paced: no samples in the last window, %d in all" % (
+                window["samples"])
+        elif window["window_samples"] == 0:
             levels.append(WARN)
             message = "no samples in the last window"
         else:
@@ -551,6 +560,13 @@ class DirectImu(BridgeNode):
         # arrives, and a diagnostic's name is its identity to aggregators.
         return status("direct_imu: report 0x%02x" % report, worst(levels),
                       message, self.current_port, values)
+
+
+def self_paced(stream):
+    """Whether a stream's caps line announced it self-paced (period_us 0:
+    a sample when something happens, such as a touch edge), so that a
+    window without samples is no fault. A stream not announced yet is not."""
+    return bool(stream.announced and not stream.period_us)
 
 
 def main(args=None):
